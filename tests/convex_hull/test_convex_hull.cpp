@@ -271,8 +271,9 @@ void checkUpdateWithOptions()
         require(hull.controls().isApprox(expected.controls(), 1e-13), "configured update matches explicit preparation");
         for (int i = 0; i < hull.numPieces(); ++i)
         {
-            const auto &actual = hull.piece(i).info();
-            const auto &reference = expected.piece(i).info();
+            const auto piece = hull.piece(i);
+            const auto &actual = piece.info();
+            const auto &reference = expected.pieceInfo(i);
             require(actual.source_segment == reference.source_segment &&
                     actual.start_time == reference.start_time && actual.duration == reference.duration,
                     "configured update refreshes piece times");
