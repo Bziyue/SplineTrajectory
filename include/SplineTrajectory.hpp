@@ -3188,6 +3188,22 @@ namespace SplineTrajectory
                 b_crackle.setZero();
             }
 
+            /** @brief Evaluate the squared acceleration at the right endpoint of this piece.
+             * @param data Valid spline in physical units.
+             * @param segment Source piece index.
+             * @return Direct duration partial at fixed local coefficients.
+             */
+            static double endEnergyDensity(const Data &data, int segment)
+            {
+                const double duration_s = data.time_segments_[segment];
+                const int base = segment * kCoefficientCount;
+                const RowVector c2 = data.trajectory_.coefficients_.row(base + 2);
+                const RowVector c3 = data.trajectory_.coefficients_.row(base + 3);
+
+                const RowVector acc_end = 2.0 * c2 + (6.0 * duration_s) * c3;
+                return acc_end.squaredNorm();
+            }
+
             /** @brief Integrate squared acceleration on one segment.
              * @param data Valid physical spline with local coefficients in ascending powers.
              * @param segment Zero-based segment index.
@@ -3644,6 +3660,23 @@ namespace SplineTrajectory
                 b_jerk << 0, 0, 0, 6, 24 * t, 60 * t2;
                 b_snap << 0, 0, 0, 0, 24, 120 * t;
                 b_crackle << 0, 0, 0, 0, 0, 120;
+            }
+
+            /** @brief Evaluate the squared jerk at the right endpoint of this piece.
+             * @param data Valid spline in physical units.
+             * @param segment Source piece index.
+             * @return Direct duration partial at fixed local coefficients.
+             */
+            static double endEnergyDensity(const Data &data, int segment)
+            {
+                const double duration_s = data.time_segments_[segment];
+                const int base = segment * kCoefficientCount;
+                const RowVector c3 = data.trajectory_.coefficients_.row(base + 3);
+                const RowVector c4 = data.trajectory_.coefficients_.row(base + 4);
+                const RowVector c5 = data.trajectory_.coefficients_.row(base + 5);
+
+                const RowVector jerk_end = 6.0 * c3 + duration_s * (24.0 * c4 + (60.0 * duration_s) * c5);
+                return jerk_end.squaredNorm();
             }
 
             /** @brief Integrate squared jerk on one segment.
@@ -4165,6 +4198,26 @@ namespace SplineTrajectory
                 b_jerk << 0, 0, 0, 6, 24 * t, 60 * t2, 120 * t3, 210 * t4;
                 b_snap << 0, 0, 0, 0, 24, 120 * t, 360 * t2, 840 * t3;
                 b_crackle << 0, 0, 0, 0, 0, 120, 720 * t, 2520 * t2;
+            }
+
+            /** @brief Evaluate the squared snap at the right endpoint of this piece.
+             * @param data Valid spline in physical units.
+             * @param segment Source piece index.
+             * @return Direct duration partial at fixed local coefficients.
+             */
+            static double endEnergyDensity(const Data &data, int segment)
+            {
+                const double duration_s = data.time_segments_[segment];
+                const int base = segment * kCoefficientCount;
+                const RowVector c4 = data.trajectory_.coefficients_.row(base + 4);
+                const RowVector c5 = data.trajectory_.coefficients_.row(base + 5);
+                const RowVector c6 = data.trajectory_.coefficients_.row(base + 6);
+                const RowVector c7 = data.trajectory_.coefficients_.row(base + 7);
+
+                const RowVector snap_end =
+                    24.0 * c4 +
+                    duration_s * (120.0 * c5 + duration_s * (360.0 * c6 + (840.0 * duration_s) * c7));
+                return snap_end.squaredNorm();
             }
 
             /** @brief Integrate squared snap on one segment.
@@ -5307,11 +5360,8 @@ namespace SplineTrajectory
             duration_partials.resize(data_.num_segments_);
             for (int segment = 0; segment < data_.num_segments_; ++segment)
             {
-                // Hold this piece's coefficients fixed even when a neighboring piece shares the knot.
-                const double duration_s = data_.time_segments_[segment];
-                const auto end = data_.trajectory_.template evaluateSegmentHorner<kCoefficientCount>(
-                    segment, duration_s, kMinDerivativeOrder);
-                duration_partials(segment) = end.squaredNorm();
+                // Use this piece's endpoint and the degree-specific multiplication order.
+                duration_partials(segment) = Equations::endEnergyDensity(data_, segment);
             }
         }
 
