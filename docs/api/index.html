@@ -615,6 +615,12 @@ void energyGradient(Gradients&amp; output) const;</code></pre>
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>Gradients</code> / <code>void</code></span></p>
 </section>
 
+<section class="api-entry" id="energyAndGradient" data-search-entry>
+<h4 data-entry-title><code>energyAndGradient / energyAndGradientAdd</code><a class="anchor" href="#energyAndGradient" aria-label="Permalink">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">Return energy and overwrite physical gradients in one pass. The additive version returns the weighted energy and adds its gradient to initialized, pre-sized storage.</span><span data-lang="zh" lang="zh-CN">一次遍历返回能量并覆盖物理梯度。累加版本返回加权能量，并将对应梯度累加到已初始化、尺寸匹配的输出中。</span></p>
+<pre class="signature"><code>double energyAndGradient(Gradients&amp; output) const;
+double energyAndGradientAdd(Gradients&amp; output, double weight = 1.0) const;</code></pre>
+</section>
 <section class="api-entry" id="energyGradientAdd" data-search-entry>
 <h4 data-entry-title><code>energyGradientAdd(output, weight)</code><a class="anchor" href="#energyGradientAdd" aria-label="Permalink / 固定链接">#</a></h4>
 <p class="api-description"><span data-lang="en" lang="en">Adds weighted gradients to initialized output without clearing it.</span><span data-lang="zh" lang="zh-CN">将加权梯度累加到已初始化输出，不清零。</span></p>

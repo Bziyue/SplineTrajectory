@@ -101,6 +101,9 @@ physical gradients. The adjoint reuses the construction factorization.
 
 Overwrite forms resize a default-constructed `Spline::Gradients` automatically. For accumulation,
 use `output.setZero(spline.numSegments())`, then `energyGradientAdd(output, weight)`.
+When both values are needed, `energyAndGradient(output)` returns the energy and overwrites the
+gradient. `energyAndGradientAdd(output, weight)` returns the weighted energy and adds its gradient
+to pre-sized storage. The cubic, quintic and septic kernels minimize acceleration, jerk and snap respectively.
 `output.setZero()` clears without changing shapes; `size()` reports segment count.
 `addWaypoint(i, partial)` accepts a row or column vector/expression and adds to row i, from 0 to N.
 

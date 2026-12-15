@@ -5714,27 +5714,21 @@ namespace SplineTrajectory
         double energyAndGradient(Gradients &grads) const
         {
             assert(data_.trajectory_.isValid());
-            const int segments = data_.num_segments_;
-            const auto &coefficients = data_.trajectory_.coefficients();
-            grads.waypoints.resize(segments + 1, DIM);
-            grads.durations.resize(segments);
+            grads.waypoints.resize(data_.num_segments_ + 1, DIM);
+            grads.durations.resize(data_.num_segments_);
+            return evaluateEnergyAndGradient<false>(grads, 1.0);
+        }
 
-            // Each waypoint receives the jump of the highest derivative, including the exterior zero traces.
-            constexpr double scale = Kernel::kWaypointGradientScale;
-            RowVector previous = RowVector::Zero();
-            double total = 0.0;
-            for (int segment = 0; segment < segments; ++segment)
-            {
-                const RowVector current = coefficients.row((segment + 1) * kCoefficientCount - 1);
-                grads.waypoints.row(segment) = scale * (current - previous);
-                previous = current;
-                grads.durations(segment) = Kernel::segmentDurationGradient(data_, segment);
-                total += Kernel::segmentEnergy(data_, segment);
-            }
-            grads.waypoints.row(segments) = -scale * previous;
-            kernel_.template computeEnergyBoundaryGradient<false>(data_, grads.boundary.start,
-                                                                  grads.boundary.end, 1.0);
-            return total;
+        /** @brief Add weighted physical gradients while computing the associated energy.
+         * @param[in,out] grads Exclusive, initialized gradient storage matching this spline.
+         * @param weight Multiplier applied to both the energy and its gradient.
+         * @return Weighted squared acceleration, jerk or snap integral in physical time.
+         * @pre The spline is valid and all arithmetic is representable. No allocation occurs.
+         */
+        double energyAndGradientAdd(Gradients &grads, double weight = 1.0) const
+        {
+            assert(data_.trajectory_.isValid());
+            return evaluateEnergyAndGradient<true>(grads, weight);
         }
 
         /** @brief Add weighted minimum-derivative energy gradients to existing physical partials.
@@ -5794,6 +5788,38 @@ namespace SplineTrajectory
         }
 
     private:
+        /** @brief Evaluate the degree-specific energy and gradient in one coefficient sweep.
+         * @tparam Add Accumulate into existing outputs when true, overwrite otherwise.
+         * @param[in,out] grads Pre-sized physical gradients, initialized for accumulation.
+         * @param weight Common multiplier for the cost and gradient.
+         * @return Weighted energy for the current, unchanged spline.
+         */
+        template <bool Add>
+        double evaluateEnergyAndGradient(Gradients &grads, double weight) const
+        {
+            const int segments = data_.num_segments_;
+            const auto &coefficients = data_.trajectory_.coefficients();
+            assert(grads.waypoints.rows() == segments + 1 && grads.durations.size() == segments);
+
+            // Each waypoint receives the jump of the highest derivative, including the exterior zero traces.
+            const double scale = weight * Kernel::kWaypointGradientScale;
+            RowVector previous = RowVector::Zero();
+            double total = 0.0;
+            for (int segment = 0; segment < segments; ++segment)
+            {
+                const RowVector current = coefficients.row((segment + 1) * kCoefficientCount - 1);
+                detail::storeGradient<Add>(grads.waypoints.row(segment), scale * (current - previous));
+                previous = current;
+                detail::storeGradient<Add>(grads.durations(segment),
+                                           weight * Kernel::segmentDurationGradient(data_, segment));
+                total += Kernel::segmentEnergy(data_, segment);
+            }
+            detail::storeGradient<Add>(grads.waypoints.row(segments), -scale * previous);
+            kernel_.template computeEnergyBoundaryGradient<Add>(data_, grads.boundary.start, grads.boundary.end,
+                                                                weight);
+            return weight * total;
+        }
+
         /** @brief Withdraw the polynomial but retain workspace capacity for a later retry. */
         void invalidate()
         {

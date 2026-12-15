@@ -28,6 +28,28 @@ template<class Spline> void checkSpline()
     const auto *storage = curve.polynomial().coefficients().data();
     typename Spline::Gradients gradient;
     curve.energyGradient(gradient);
+
+    // Both fused paths must include the endpoint terms and preserve unrelated partials.
+    auto expected = gradient;
+    expected.boundary.end.j.setConstant(0.75);
+    auto combined = expected;
+    auto overwritten = expected;
+    constexpr double weight = 0.375;
+    curve.energyGradientAdd(expected, weight);
+    Eigen::internal::set_is_malloc_allowed(false);
+    const double weighted = curve.energyAndGradientAdd(combined, weight);
+    const double energy = curve.energyAndGradient(overwritten);
+    Eigen::internal::set_is_malloc_allowed(true);
+    const auto matches = [](const auto &a, const auto &b)
+    {
+        return a.waypoints.isApprox(b.waypoints) && a.durations.isApprox(b.durations) &&
+               a.boundary.start.v.isApprox(b.boundary.start.v) && a.boundary.end.v.isApprox(b.boundary.end.v) &&
+               a.boundary.start.a.isApprox(b.boundary.start.a) && a.boundary.end.a.isApprox(b.boundary.end.a) &&
+               a.boundary.start.j.isApprox(b.boundary.start.j) && a.boundary.end.j.isApprox(b.boundary.end.j);
+    };
+    require(matches(combined, expected) && matches(overwritten, gradient), "Fused gradient mismatch");
+    require(std::abs(energy - curve.energy()) <= 1e-12 * energy &&
+            std::abs(weighted - weight * energy) <= 1e-12 * energy, "Fused energy mismatch");
     Matrix gc = Matrix::Ones(2 * Spline::kCoefficientCount, Spline::kDimension);
     Eigen::VectorXd gt = Eigen::VectorXd::Zero(2);
     Eigen::internal::set_is_malloc_allowed(false);

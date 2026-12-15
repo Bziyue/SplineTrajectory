@@ -1915,8 +1915,7 @@ namespace SplineTrajectory
             {
                 return 0.0;
             }
-            state_.spline.energyGradientAdd(buffers_.grads, weight);
-            return weight * state_.spline.energy();
+            return state_.spline.energyAndGradientAdd(buffers_.grads, weight);
         }
 
         /** @brief Map one physical waypoint gradient into its decision slice.
