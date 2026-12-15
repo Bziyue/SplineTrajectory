@@ -73,26 +73,6 @@ namespace SplineTrajectory
 
         struct HullKernelFactory
         {
-            /** @brief Compute a binomial coefficient using symmetry.
-             * @param n Nonnegative power.
-             * @param k Number of elements selected.
-             * @return The number of k-element subsets, or zero outside 0..n.
-             */
-            static double binomial(int n, int k)
-            {
-                if (k < 0 || k > n)
-                {
-                    return 0.0;
-                }
-                k = std::min(k, n - k);
-                double result = 1.0;
-                for (int i = 1; i <= k; ++i)
-                {
-                    result *= static_cast<double>(n - k + i) / static_cast<double>(i);
-                }
-                return result;
-            }
-
             /** @brief Compute the multiplier from repeated monomial differentiation.
              * @param n Nonnegative power.
              * @param count Number of derivatives, between zero and n.
@@ -117,9 +97,13 @@ namespace SplineTrajectory
                 Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(degree + 1, degree + 1);
                 for (int i = 0; i <= degree; ++i)
                 {
-                    for (int k = 0; k <= i; ++k)
+                    // Form C(i,k) / C(degree,k) directly. Neither binomial has to fit in a double.
+                    long double ratio = 1.0L;
+                    matrix(i, 0) = 1.0;
+                    for (int k = 1; k <= i; ++k)
                     {
-                        matrix(i, k) = binomial(i, k) / binomial(degree, k);
+                        ratio *= static_cast<long double>(i - k + 1) / (degree - k + 1);
+                        matrix(i, k) = static_cast<double>(ratio);
                     }
                 }
                 return matrix;
@@ -152,14 +136,13 @@ namespace SplineTrajectory
                 const int count = kernel.degree + 1;
                 const long double width = 1.0L / kernel.leaves_per_segment;
                 Eigen::Matrix<long double, Eigen::Dynamic, Eigen::Dynamic> scaled(count, count);
-                long double width_power = 1.0L;
-                for (int row = 0; row < count; ++row)
+                for (int column = 0; column < count; ++column)
                 {
-                    for (int column = row; column < count; ++column)
+                    scaled(0, column) = 1.0L;
+                    for (int row = 1; row <= column; ++row)
                     {
-                        scaled(row, column) = binomial(column, row) * width_power;
+                        scaled(row, column) = scaled(row - 1, column) * width * (column - row + 1) / row;
                     }
-                    width_power *= width;
                 }
 
                 // Only the offset changes between leaves. Fill the upper triangle by diagonals.
@@ -1112,25 +1095,30 @@ namespace SplineTrajectory
                 const double width = acceleration_hull_.pieceInfo(first).duration;
                 const double position_step = width / degree;
                 const double velocity_step = width / (degree - 1);
-                RowVector position = coefficients.row(segment * (degree + 1));
-                RowVector velocity = coefficients.row(segment * (degree + 1) + 1);
+                // Keep small displacements separate from the initial values until storing each control.
+                const auto initial_position = coefficients.row(segment * (degree + 1));
+                const auto initial_velocity = coefficients.row(segment * (degree + 1) + 1);
+                RowVector displacement = RowVector::Zero();
+                RowVector velocity_change = RowVector::Zero();
+                RowVector velocity = initial_velocity;
                 for (int piece = first; piece < first + leaves; ++piece)
                 {
                     const int p = piece * (degree + 1);
                     const int v = piece * degree;
                     const int a = piece * (degree - 1);
                     // Adjacent leaves share their endpoint values, but retain distinct gradient rows.
-                    positions_.row(p) = position;
+                    positions_.row(p) = initial_position + displacement;
                     velocities_.row(v) = velocity;
                     for (int i = 0; i < degree - 1; ++i)
                     {
-                        position += position_step * velocity;
-                        velocity += velocity_step * accelerations().row(a + i);
-                        positions_.row(p + i + 1) = position;
+                        displacement += position_step * velocity;
+                        velocity_change += velocity_step * accelerations().row(a + i);
+                        velocity = initial_velocity + velocity_change;
+                        positions_.row(p + i + 1) = initial_position + displacement;
                         velocities_.row(v + i + 1) = velocity;
                     }
-                    position += position_step * velocity;
-                    positions_.row(p + degree) = position;
+                    displacement += position_step * velocity;
+                    positions_.row(p + degree) = initial_position + displacement;
                 }
             }
         }

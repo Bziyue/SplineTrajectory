@@ -419,6 +419,65 @@ void checkJointKinematics()
     }
 }
 
+/** @brief Preserve small motion at large offsets and compare normalized curves across time scales. */
+void checkNumericalRange()
+{
+    // These increments are smaller than one unit in the last place of the initial value.
+    const double duration = std::ldexp(1.0, -10);
+    Matrix translated = Matrix::Zero(8, 3);
+    translated.row(0) << 1e12, 0.0, 0.0;
+    translated.row(1) << 1.0, 1e12, 0.0;
+    translated.row(2) << 0.0, 0.5, 0.0;
+    const auto short_curve = PPoly::create({0.0, duration}, translated, 8);
+    SplineTrajectory::BezierKinematicsWorkspace<3> joint;
+    joint.prepare(short_curve, 6);
+    joint.update(short_curve);
+    require(joint.positions().bottomRows(1)(0, 0) == 1e12 + duration, "Lost displacement at a large offset");
+    require(joint.velocities().bottomRows(1)(0, 1) == 1e12 + duration, "Lost velocity change at a large offset");
+
+    const Matrix normalized = Matrix::Random(8, 3);
+    const auto reference = PPoly::create({0.0, 1.0}, normalized, 8);
+    auto position = SplineTrajectory::toBezier(reference, 0, 6);
+    auto velocity = SplineTrajectory::toBezier(reference, 1, 6);
+    auto acceleration = SplineTrajectory::toBezier(reference, 2, 6);
+    for (int exponent : {-20, 20})
+    {
+        const double scale = std::ldexp(1.0, exponent);
+        Matrix coefficients = normalized;
+        for (int power = 1; power < 8; ++power)
+        {
+            coefficients.row(power) *= std::ldexp(1.0, -power * exponent);
+        }
+        joint.update(PPoly::create({0.0, scale}, coefficients, 8));
+        require(joint.positions().isApprox(position.controls(), 1e-12), "Rescaled positions");
+        require((scale * joint.velocities()).isApprox(velocity.controls(), 1e-12), "Rescaled velocities");
+        require((scale * scale * joint.accelerations()).isApprox(acceleration.controls(), 1e-12),
+                "Rescaled accelerations");
+        const Matrix dp = Matrix::Random(joint.positions().rows(), 3);
+        const Matrix dv = scale * Matrix::Random(joint.velocities().rows(), 3);
+        const Matrix da = scale * scale * Matrix::Random(joint.accelerations().rows(), 3);
+        Matrix dc = Matrix::Zero(8, 3);
+        Eigen::VectorXd dt = Eigen::VectorXd::Zero(1);
+        joint.backwardAdd(dp, dv, da, dc, dt);
+        Matrix expected_dc = Matrix::Zero(8, 3);
+        Eigen::VectorXd expected_dt = Eigen::VectorXd::Zero(1);
+        position.backwardAdd(dp, expected_dc, expected_dt);
+        velocity.backwardAdd(dv / scale, expected_dc, expected_dt);
+        acceleration.backwardAdd(da / (scale * scale), expected_dc, expected_dt);
+        for (int power = 0; power < 8; ++power)
+        {
+            dc.row(power) *= std::ldexp(1.0, -power * exponent);
+        }
+        require(dc.isApprox(expected_dc, 1e-11), "Rescaled coefficient partials");
+        require(relativeError(scale * dt(0), expected_dt(0)) < 1e-11, "Rescaled duration partials");
+    }
+
+    // C(1030,515) exceeds double range although this matrix contains only entries in [0,1].
+    const auto basis = Hull::powerToControlMatrix(1030);
+    require(basis.allFinite() && basis(1030, 515) == 1.0 && std::abs(basis(1029, 515) - 0.5) < 1e-13,
+            "High-degree Bernstein ratios must stay finite");
+}
+
 /** @brief Compare active leaves against dense adjoints with zeros on skipped rows. */
 void checkActivePieces()
 {
@@ -550,6 +609,7 @@ int main()
         checkUpdateWithOptions();
         checkActivePieces();
         checkJointKinematics();
+        checkNumericalRange();
         checkFixedTopologyEigenAllocationFree();
         checkBezierDimensions<1>();
         checkBezierDimensions<2>();
