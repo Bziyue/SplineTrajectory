@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-compiler, include, eigen, readme = sys.argv[1:]
+compiler, include, eigen, readme, *emulator = sys.argv[1:]
 blocks = re.findall(r'```cpp\n(.*?)```', pathlib.Path(readme).read_text(), re.DOTALL)
 if not blocks:
     raise SystemExit(f'No C++ examples found in {readme}')
@@ -19,4 +19,4 @@ with tempfile.TemporaryDirectory(prefix='spline-readme-') as temporary:
         subprocess.run([compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-I' + include, '-isystem', eigen, str(path),
                         '-o', str(executable)], check=True)
-        subprocess.run([str(executable)], check=True)
+        subprocess.run([*emulator, str(executable)], check=True)

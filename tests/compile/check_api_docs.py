@@ -75,7 +75,7 @@ def check_links(page, html_path, repository):
 
 
 def main():
-    compiler, include, eigen, html = sys.argv[1:]
+    compiler, include, eigen, html, *emulator = sys.argv[1:]
     html_path = Path(html).resolve()
     repository = Path(include).resolve().parent
     page = ApiPage(html_path.read_text())
@@ -93,7 +93,7 @@ def main():
             subprocess.run([compiler, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
                             '-I' + include, '-isystem', eigen, '-isystem', str(solver_include),
                             str(path), '-o', str(executable)], check=True, timeout=120)
-            subprocess.run([str(executable)], check=True, timeout=30)
+            subprocess.run([*emulator, str(executable)], check=True, timeout=30)
     print(f'{len(page.examples)} programs passed; anchors, assets and repository links checked.')
 
 

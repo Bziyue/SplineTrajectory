@@ -45,3 +45,9 @@ CPU-specific vectorization on a deployment machine.
 with nonzero endpoint derivatives. With `SPLINE_BUILD_BENCHMARKS=ON`, the
 `planner_super_short_segment` test also replays the
 [saved MINCO comparison](../docs/numerical_notes.md#short-segment-stress-case).
+
+For cross builds, `CMAKE_CROSSCOMPILING_EMULATOR` supplies the command and arguments
+needed to execute target binaries. The README and API checks pass the same command to
+their generated programs. For example, a Linux ARM64 toolchain can set
+`-DCMAKE_CROSSCOMPILING_EMULATOR="qemu-aarch64;-L;/usr/aarch64-linux-gnu"` when that
+directory contains the target runtime.
