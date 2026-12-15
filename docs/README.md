@@ -11,6 +11,7 @@
 | [Tests](../tests/README.md) | Test suites and commands |
 | [Benchmarks](benchmarks.md) | Performance comparisons and test methods |
 | [Numerical notes](numerical_notes.md) | Conditioning, solver status and constraint interpretation |
+| [Source compatibility](api_contract.md) | Public contracts and change review |
 | [API migration](api_migration.md) | Updating previous API names |
 
 For offline browsing, open `docs/api/index.html` after cloning the repository.

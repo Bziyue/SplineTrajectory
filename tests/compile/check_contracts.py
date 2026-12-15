@@ -12,7 +12,8 @@ prefix = '''#include "SplineOptimizer.hpp"
 using S = SplineTrajectory::QuinticSplineND<3>;
 using O = SplineTrajectory::SplineOptimizer<S>;
 '''
-cases = []
+contract = pathlib.Path(__file__).with_name('public_api.cpp')
+cases = [('public-api', contract.read_text(), None)]
 for header in ('SplineTrajectory.hpp', 'SplineOptimizer.hpp', 'SplineConvexHull.hpp'):
     cases.append((header, '#include "' + header + '"\nint main() {}', None))
 cases += [
@@ -35,6 +36,9 @@ int main() { O o; Eigen::VectorXd x, g; Objective f; o.evaluate(x,g,f); }''',
      'kDerivativeOrder'),
     ('temporary-sampler', prefix + 'int main() { auto s = S::Polynomial{}.makeSampler<3>(); }', 'deleted'),
     ('temporary-polynomial', prefix + 'int main() { const auto &s = S{}.polynomial(); }', 'deleted'),
+    ('temporary-parameters', prefix + 'int main() { auto p = O{}.parameters(); }', 'deleted'),
+    ('temporary-hull', '#include "SplineConvexHull.hpp"\n'
+                       'int main() { auto p = SplineTrajectory::ConvexHullWorkspace<3>{}.controls(); }', 'deleted'),
     ('temporary-reference', prefix + 'int main() { auto f = std::ref(SplineTrajectory::NoObjective{}); }', 'deleted'),
 ]
 with tempfile.TemporaryDirectory(prefix='spline-compile-') as directory:
