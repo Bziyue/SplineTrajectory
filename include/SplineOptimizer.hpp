@@ -2174,7 +2174,7 @@ namespace SplineTrajectory
                               double inverse_s, bool record, IntegralAccumulator &sum)
         {
             // Each coefficient contributes to four consecutive state rows in one product.
-            // Snap and crackle use separate rows only when required for time drift.
+            // Snap needs a separate row only for higher-order costs.
             const auto &node = prepared_.nodes[point.step_index];
             const Eigen::Matrix<double, kJerk + 1, DIM> values = node.state_basis * coefficients;
             const double inverse2 = inverse_s * inverse_s;
@@ -2204,7 +2204,8 @@ namespace SplineTrajectory
                 return result.status;
             }
 
-            // Each derivative contributes both a coefficient partial and local time drift.
+            // With normalized coefficients fixed, derivative d carries a factor T^(-d).
+            // Its duration partial is -d/T times its value, before applying quadrature weights.
             const double weight = node.weight * point.step_size;
             const auto addPartial = [&](int order, const Vector &partial, double scale)
             {
@@ -2212,34 +2213,31 @@ namespace SplineTrajectory
             };
 
             addPartial(kPosition, partials.p, weight);
-            double drift = partials.p.dot(state.v);
+            double derivative_scaling = 0.0;
             if constexpr (Order >= kVelocity)
             {
                 addPartial(kVelocity, partials.v, weight * inverse_s);
-                drift += partials.v.dot(state.a);
+                derivative_scaling += kVelocity * partials.v.dot(state.v);
             }
             if constexpr (Order >= kAcceleration)
             {
                 addPartial(kAcceleration, partials.a, weight * inverse2);
-                drift += partials.a.dot(state.j);
+                derivative_scaling += kAcceleration * partials.a.dot(state.a);
             }
             if constexpr (Order >= kJerk)
             {
                 addPartial(kJerk, partials.j, weight * inverse3);
-                drift += partials.j.dot(state.s);
+                derivative_scaling += kJerk * partials.j.dot(state.j);
             }
             if constexpr (Order >= kSnap)
             {
-                const Vector crackle =
-                    (inverse4 * inverse_s) * (node.basis.row(kCrackle) * coefficients).transpose();
                 addPartial(kSnap, partials.s, weight * inverse4);
-                drift += partials.s.dot(crackle);
+                derivative_scaling += kSnap * partials.s.dot(state.s);
             }
 
             // Duration also affects the integration measure and the absolute sample time.
             sum.cost += result.cost * weight;
-            sum.duration_partial += result.cost * node.measure_partial;
-            sum.duration_partial += drift * point.alpha * weight;
+            sum.duration_partial += (result.cost - derivative_scaling) * node.measure_partial;
             sum.duration_partial += partials.trajectory_time * point.alpha * weight;
             sum.explicit_time_partial += partials.trajectory_time * weight;
             if (record)
@@ -2288,8 +2286,16 @@ namespace SplineTrajectory
                 }
             }
 
-            // Undo time normalization before subsequent stages add their partials.
-            buffers_.grad_times(segment) = sum.duration_partial;
+            // A normalized coefficient q_k = T^k c_k contributes k <q_k, dJ/dq_k> / T.
+            // The accumulated partial includes every point, so this contraction runs once per segment.
+            double coefficient_scaling = 0.0;
+            for (int power = 1; power < Spline::kCoefficientCount; ++power)
+            {
+                coefficient_scaling += power * sum.coefficients.row(power).dot(coefficients.row(power));
+            }
+
+            // Publish physical partials before sample and coefficient callbacks add their terms.
+            buffers_.grad_times(segment) = sum.duration_partial + coefficient_scaling * inverse_s;
             buffers_.trajectory_time_grad_buffer(segment) = sum.explicit_time_partial;
             const int base = segment * Spline::kCoefficientCount;
             for (int power = 0; power < Spline::kCoefficientCount; ++power)

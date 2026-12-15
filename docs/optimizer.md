@@ -147,7 +147,9 @@ weights, interval lengths, state drift and dependencies on preceding durations.
 
 The integral functor may declare `static constexpr int kDerivativeOrder` in [0, 4], default 4.
 Position is 0, velocity 1, acceleration 2, jerk 3 and snap 4. Set the order to the highest
-derivative used by the cost. The optimizer computes one further derivative for time drift.
+derivative used by the cost. The optimizer accounts for the time scaling of each physical derivative
+at the quadrature node. It contracts the accumulated coefficient partials with the normalized
+polynomial once per segment to recover the remaining duration derivative.
 
 `IntegralPointInfo` provides `segment_index/count`, `step_index/count`, `alpha`, `segment_duration`,
 `step_size`, `segment_time` (seconds from the segment start), and `trajectory_time` (on the caller's
