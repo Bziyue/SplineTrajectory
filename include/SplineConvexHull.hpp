@@ -807,9 +807,7 @@ namespace SplineTrajectory
             {
                 return;
             }
-            assert(active_pieces.front() >= 0 && active_pieces.back() < numPieces());
-            assert(std::adjacent_find(active_pieces.begin(), active_pieces.end(), std::greater_equal<int>()) ==
-                   active_pieces.end());
+            assert(validSelection(active_pieces));
             if (active_pieces.size() == pieces_.size())
             {
                 accumulateControlGradients(control_gradients, coefficient_gradients, duration_gradients);
@@ -911,6 +909,16 @@ namespace SplineTrajectory
         CoefficientMatrix normalized_derivative_;
         std::vector<PieceInfo> pieces_;
         std::shared_ptr<const detail::ConvexHullKernel> kernel_;
+
+        /** @brief Check the index contract shared by both sparse pullbacks.
+         * @param pieces Nonempty selection in global piece order.
+         * @return True for strictly increasing indices within this workspace.
+         */
+        bool validSelection(const std::vector<int> &pieces) const
+        {
+            return pieces.front() >= 0 && pieces.back() < numPieces() &&
+                   std::adjacent_find(pieces.begin(), pieces.end(), std::greater_equal<int>()) == pieces.end();
+        }
 
         /** @brief Apply the transpose to a contiguous range of one segment's leaves.
          * @tparam Count Controls per leaf, or Eigen::Dynamic for large polynomials.
@@ -1138,33 +1146,35 @@ namespace SplineTrajectory
          */
         void update(const std::vector<double> &breakpoints, const CoefficientMatrix &coefficients)
         {
-            for (int segment = 0; segment < num_source_segments_; ++segment)
-            {
-                const double duration = breakpoints[segment + 1] - breakpoints[segment];
-                normalizeSegment(segment, segment, duration, coefficients);
-                dispatchControlCount(
-                    [&](auto width)
+            // Every segment has the same control count. Select the fixed-size kernel once.
+            dispatchControlCount(
+                [&](auto width)
+                {
+                    constexpr int count = decltype(width)::value;
+                    const int leaves = kernel_->leaves_per_segment;
+                    for (int segment = 0; segment < num_source_segments_; ++segment)
                     {
-                        constexpr int count_per_piece = decltype(width)::value;
-                        if constexpr (count_per_piece == Eigen::Dynamic)
+                        const double start = breakpoints[segment];
+                        const double duration = breakpoints[segment + 1] - start;
+                        normalizeSegment(segment, segment, duration, coefficients);
+                        if constexpr (count == Eigen::Dynamic)
                         {
                             writeDynamicControls(segment);
                         }
                         else
                         {
-                            writeFixedControls<count_per_piece>(segment);
+                            writeFixedControls<count>(segment);
                         }
-                    });
 
-                // Subdivision fractions stay fixed. Only the physical times change.
-                const double piece_duration = duration / kernel_->leaves_per_segment;
-                for (int leaf = 0; leaf < kernel_->leaves_per_segment; ++leaf)
-                {
-                    auto &piece = pieces_[segment * kernel_->leaves_per_segment + leaf];
-                    piece.start_time = breakpoints[segment] + piece.source_fraction_begin * duration;
-                    piece.duration = piece_duration;
-                }
-            }
+                        const double piece_duration = duration / leaves;
+                        for (int leaf = 0; leaf < leaves; ++leaf)
+                        {
+                            auto &piece = pieces_[segment * leaves + leaf];
+                            piece.start_time = start + piece.source_fraction_begin * duration;
+                            piece.duration = piece_duration;
+                        }
+                    }
+                });
             initialized_ = true;
         }
     };
@@ -1537,13 +1547,11 @@ namespace SplineTrajectory
         {
             const ControlPartials partials{position_gradients, velocity_gradients, acceleration_gradients};
             checkShapes(partials, coefficient_gradients, duration_gradients);
-            assert(std::adjacent_find(active_pieces.begin(), active_pieces.end(), std::greater_equal<int>()) ==
-                   active_pieces.end());
             if (active_pieces.empty())
             {
                 return;
             }
-            assert(active_pieces.front() >= 0 && active_pieces.back() < acceleration_hull_.numPieces());
+            assert(acceleration_hull_.validSelection(active_pieces));
             if (active_pieces.size() == static_cast<std::size_t>(acceleration_hull_.numPieces()))
             {
                 backwardAdd(position_gradients, velocity_gradients, acceleration_gradients,

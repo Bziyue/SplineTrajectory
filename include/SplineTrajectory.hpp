@@ -358,6 +358,9 @@ namespace SplineTrajectory
     {
         template <int DIM, int DEGREE>
         class SplineKernel;
+
+        template <int DIM, int Degree>
+        struct KnotEquations;
     }
 
     /** @brief Owning piecewise polynomial in caller-defined coordinates and seconds.
@@ -1913,6 +1916,8 @@ namespace SplineTrajectory
         friend class SplineND;
         template <int, int>
         friend class detail::SplineKernel;
+        template <int, int>
+        friend struct detail::KnotEquations;
 
         /** @brief Adopt the computed coefficient matrix without another full copy.
          * @param times Strictly increasing physical breakpoints in seconds, passed by value.
@@ -2180,41 +2185,6 @@ namespace SplineTrajectory
             else
             {
                 destination = value;
-            }
-        }
-
-        /** @brief Compute all position gradients from endpoint terms and highest-derivative jumps.
-         * @tparam Add Select accumulation or overwrite at compile time.
-         * @tparam Scale Signed multiplier of the right-minus-left highest power coefficient.
-         * @param polynomial Valid minimum-derivative spline in physical time; borrowed for this call.
-         * @param[in,out] gradient All N+1 waypoint gradients in the caller's coordinates.
-         *        Overwrite resizes the output; accumulation requires matching initialized storage.
-         * @param weight Multiplier of the energy contribution.
-         * @pre The spline is valid.
-         * @note Requires the per-order energy multiplier and exclusive access to gradient.
-         */
-        template <int Scale, bool Add = false, int DIM, int CoefficientCount>
-        inline void computeEnergyWaypointGradient(const PPolyND<DIM, CoefficientCount> &polynomial,
-                                                  typename PPolyND<DIM>::CoefficientMatrix &gradient,
-                                                  double weight)
-        {
-            const int segments = polynomial.numSegments();
-            if constexpr (!Add)
-            {
-                gradient.resize(segments + 1, DIM);
-            }
-
-            // Integration by parts leaves only the highest-derivative jump at each interior knot.
-            const auto &coefficients = polynomial.coefficients();
-            const auto first = coefficients.row(CoefficientCount - 1);
-            const auto last = coefficients.row(segments * CoefficientCount - 1);
-            storeGradient<Add>(gradient.row(0), weight * (static_cast<double>(Scale) * first));
-            storeGradient<Add>(gradient.row(segments), -weight * static_cast<double>(Scale) * last);
-            for (int knot = 1; knot < segments; ++knot)
-            {
-                const auto left = coefficients.row((knot - 1) * CoefficientCount + CoefficientCount - 1);
-                const auto right = coefficients.row(knot * CoefficientCount + CoefficientCount - 1);
-                storeGradient<Add>(gradient.row(knot), (weight * static_cast<double>(Scale)) * (right - left));
             }
         }
 
@@ -3157,16 +3127,12 @@ namespace SplineTrajectory
         class SplineKernel<DIM, 3>
         {
         public:
-            using Vector = Eigen::Matrix<double, DIM, 1>;
+            using Equations = SplineKernel;
             using RowVector = Eigen::Matrix<double, 1, DIM>;
-            static constexpr int kMatrixOptions = (DIM == 1) ? Eigen::ColMajor : Eigen::RowMajor;
-            using CoefficientMatrix = Eigen::Matrix<double, Eigen::Dynamic, DIM, kMatrixOptions>;
+            using CoefficientMatrix = typename PPolyND<DIM>::CoefficientMatrix;
 
-            static constexpr int kDimension = DIM;
-            static constexpr int kDegree = 3;
             static constexpr int kCoefficientCount = 4;
             static constexpr int kMinDerivativeOrder = 2;
-            using Polynomial = PPolyND<DIM, kCoefficientCount>;
 
             using Gradients = SplineGradients<DIM>;
 
@@ -3211,11 +3177,12 @@ namespace SplineTrajectory
                                                      Eigen::Matrix<double, 1, kCoefficientCount> &b_snap,
                                                      Eigen::Matrix<double, 1, kCoefficientCount> &b_crackle)
             {
-                double t1 = t, t2 = t1 * t1, t3 = t2 * t1;
+                const double t2 = t * t;
+                const double t3 = t2 * t;
 
-                b_pos << 1, t1, t2, t3;
-                b_vel << 0, 1, 2 * t1, 3 * t2;
-                b_acc << 0, 0, 2, 6 * t1;
+                b_pos << 1, t, t2, t3;
+                b_vel << 0, 1, 2 * t, 3 * t2;
+                b_acc << 0, 0, 2, 6 * t;
                 b_jerk << 0, 0, 0, 6;
                 b_snap.setZero();
                 b_crackle.setZero();
@@ -3239,23 +3206,6 @@ namespace SplineTrajectory
                 return duration_s * (mean.squaredNorm() + linear.squaredNorm() * (1.0 / 3.0));
             }
 
-            /** @brief Integrate the squared physical derivative minimized by this spline.
-             * @param data Physical spline data borrowed for this call.
-             * @return Energy in physical units; requires a successfully constructed spline.
-             */
-            double energy(const Data &data) const
-            {
-                assert(data.trajectory_.isValid());
-
-                double total_energy = 0.0;
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    total_energy += segmentEnergy(data, segment);
-                }
-
-                return total_energy;
-            }
-
             /** @brief Compute partial gradient of energy w.r.t. polynomial coefficients.
              *
              * @param data Physical spline data borrowed for this call.
@@ -3264,7 +3214,7 @@ namespace SplineTrajectory
              * @note Computes the direct partial derivative. Output resizes automatically and reuses matching storage.
              * @pre The spline is valid.
              */
-            void energyCoefficientPartials(const Data &data, CoefficientMatrix &coefficient_partials) const
+            static void energyCoefficientPartials(const Data &data, CoefficientMatrix &coefficient_partials)
             {
                 assert(data.trajectory_.isValid());
                 coefficient_partials.setZero(data.num_segments_ * kCoefficientCount, DIM);
@@ -3283,31 +3233,6 @@ namespace SplineTrajectory
 
                     coefficient_partials.row(segment * kCoefficientCount + 3) =
                         12.0 * c2 * duration2 + 24.0 * c3 * duration3;
-                }
-            }
-
-            /** @brief Compute partial gradient of energy w.r.t. segment durations.
-             *
-             * @param data Physical spline data borrowed for this call.
-             * @param[out] duration_partials One direct energy partial per duration, in physical seconds.
-             * @note Local coefficients are held fixed. Output resizes automatically and reuses matching storage.
-             * @pre The spline is valid.
-             */
-            void energyDurationPartials(const Data &data, Eigen::VectorXd &duration_partials) const
-            {
-                assert(data.trajectory_.isValid());
-                duration_partials.resize(data.num_segments_);
-
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    const double duration_s = data.time_segments_[segment];
-
-                    const RowVector c2 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 2);
-                    const RowVector c3 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 3);
-
-                    RowVector acc_end = 2.0 * c2 + (6.0 * duration_s) * c3;
-
-                    duration_partials(segment) = acc_end.squaredNorm();
                 }
             }
 
@@ -3341,18 +3266,18 @@ namespace SplineTrajectory
             /** @brief Propagate gradients from coefficients/times to waypoints and boundaries (reference overload).
              *
              * @param data Physical spline data borrowed for this call.
-             * @param partialGradByCoeffs Input partial gradient ∂L/∂C, size (4N) × DIM.
+             * @param coefficient_partials Input partial gradient ∂L/∂C, size (4N) × DIM.
              * @param[in,out] grads Prepared gradients initialized with independent duration partials.
              * @pre Input partials are finite and match the constructed spline; no input scan is performed.
              * @note Reuses the cached factorization with the same numerical strategy as construction.
              * @pre The spline is valid.
              */
-            void backward(const Data &data, const CoefficientMatrix &partialGradByCoeffs, Gradients &grads)
+            void backward(const Data &data, const CoefficientMatrix &coefficient_partials, Gradients &grads)
             {
                 // Each right endpoint is written before becoming the next left endpoint.
                 adjoint_.row(0).setZero();
 
-                pullbackCoefficients(data, partialGradByCoeffs, grads);
+                pullbackCoefficients(data, coefficient_partials, grads);
                 solveAdjoint(data, grads);
 
                 // A fully clamped segment has no free knot derivatives to correct.
@@ -3379,28 +3304,6 @@ namespace SplineTrajectory
                 return -term_acc + term_jv;
             }
 
-            /** @brief Write duration terms from the endpoint energy identity.
-             * @tparam Add Select accumulation or overwrite at compile time.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] grad Duration gradients in physical seconds; overwrite resizes the output,
-             *        accumulation requires matching initialized storage.
-             * @param weight Energy multiplier.
-             * @pre The spline is valid; arithmetic is representable.
-             */
-            template <bool Add>
-            void computeEnergyDurationGradient(const Data &data, Eigen::VectorXd &grad, double weight) const
-            {
-                if constexpr (!Add)
-                {
-                    grad.resize(data.num_segments_);
-                }
-
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    detail::storeGradient<Add>(grad(segment), weight * segmentDurationGradient(data, segment));
-                }
-            }
-
             /** @brief Write integration-by-parts terms at the two clamped endpoints.
              * @tparam Add Select accumulation or overwrite at compile time.
              * @param data Physical spline data borrowed for this call.
@@ -3410,8 +3313,8 @@ namespace SplineTrajectory
              * @pre The spline is valid; outputs are exclusive.
              */
             template <bool Add>
-            void computeEnergyBoundaryGradient(const Data &data, EndpointDerivatives<DIM> &start,
-                                               EndpointDerivatives<DIM> &end, double weight) const
+            static void computeEnergyBoundaryGradient(const Data &data, EndpointDerivatives<DIM> &start,
+                                               EndpointDerivatives<DIM> &end, double weight)
             {
                 if constexpr (!Add)
                 {
@@ -3676,36 +3579,27 @@ namespace SplineTrajectory
             }
         };
 
-        /** @brief Specialized minimum-derivative numerical implementation for degree 5.
-         * @note Owns only reusable solve caches. Physical inputs and the polynomial are borrowed per call;
-         *       no pointer or reference to the enclosing spline survives a call.
+        /** @brief Degree-5 minimum-jerk equations, Hermite map and physical derivatives.
+         * @note Stores derivative rows and reciprocal powers. The block solver owns the factors.
          */
         template <int DIM>
-        class SplineKernel<DIM, 5>
+        struct KnotEquations<DIM, 5>
         {
-        public:
-            using Vector = Eigen::Matrix<double, DIM, 1>;
             using RowVector = Eigen::Matrix<double, 1, DIM>;
-            static constexpr int kMatrixOptions = (DIM == 1) ? Eigen::ColMajor : Eigen::RowMajor;
-            using CoefficientMatrix = Eigen::Matrix<double, Eigen::Dynamic, DIM, kMatrixOptions>;
+            using CoefficientMatrix = typename PPolyND<DIM>::CoefficientMatrix;
 
-            static constexpr int kDimension = DIM;
-            static constexpr int kDegree = 5;
             static constexpr int kCoefficientCount = 6;
             static constexpr int kMinDerivativeOrder = 3;
-            using Polynomial = PPolyND<DIM, kCoefficientCount>;
 
             using Gradients = SplineGradients<DIM>;
 
             using Data = SplineData<DIM, 5>;
             static constexpr int kWaypointGradientScale = -240;
 
-        private:
             // Knot-major rows: each knot's physical derivatives are adjacent in memory.
             static constexpr int kDerivativesPerKnot = 2;
             using Factor = detail::BlockLDLT2;
             using Block = typename Factor::Block;
-            std::vector<Factor> factors_;
             CoefficientMatrix derivatives_;
             CoefficientMatrix adjoint_;
             CoefficientMatrix adjoint_coefficients_;
@@ -3720,11 +3614,7 @@ namespace SplineTrajectory
                 double h5_inv;
             };
             std::vector<TimePowers> time_powers_;
-            bool factors_ready_ = false;
-            KnotSolve strategy_ = KnotSolve::Direct;
-            ScaledKnotSystem<kDegree> scaled_system_;
 
-        public:
             /** @brief Evaluate monomial bases in local physical time, through crackle.
              * @param t Local time in seconds.
              * @param[out] b_pos Position basis.
@@ -3743,13 +3633,16 @@ namespace SplineTrajectory
                                                      Eigen::Matrix<double, 1, kCoefficientCount> &b_snap,
                                                      Eigen::Matrix<double, 1, kCoefficientCount> &b_crackle)
             {
-                double t1 = t, t2 = t1 * t1, t3 = t2 * t1, t4 = t3 * t1, t5 = t4 * t1;
+                const double t2 = t * t;
+                const double t3 = t2 * t;
+                const double t4 = t3 * t;
+                const double t5 = t4 * t;
 
-                b_pos << 1, t1, t2, t3, t4, t5;
-                b_vel << 0, 1, 2 * t1, 3 * t2, 4 * t3, 5 * t4;
-                b_acc << 0, 0, 2, 6 * t1, 12 * t2, 20 * t3;
-                b_jerk << 0, 0, 0, 6, 24 * t1, 60 * t2;
-                b_snap << 0, 0, 0, 0, 24, 120 * t1;
+                b_pos << 1, t, t2, t3, t4, t5;
+                b_vel << 0, 1, 2 * t, 3 * t2, 4 * t3, 5 * t4;
+                b_acc << 0, 0, 2, 6 * t, 12 * t2, 20 * t3;
+                b_jerk << 0, 0, 0, 6, 24 * t, 60 * t2;
+                b_snap << 0, 0, 0, 0, 24, 120 * t;
                 b_crackle << 0, 0, 0, 0, 0, 120;
             }
 
@@ -3775,23 +3668,6 @@ namespace SplineTrajectory
                                      quadratic.squaredNorm() * (1.0 / 5.0));
             }
 
-            /** @brief Integrate the squared physical derivative minimized by this spline.
-             * @param data Physical spline data borrowed for this call.
-             * @return Energy in physical units; requires a successfully constructed spline.
-             */
-            double energy(const Data &data) const
-            {
-                assert(data.trajectory_.isValid());
-
-                double total_energy = 0.0;
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    total_energy += segmentEnergy(data, segment);
-                }
-
-                return total_energy;
-            }
-
             /** @brief Compute partial gradient of energy w.r.t. polynomial coefficients.
              *
              * @param data Physical spline data borrowed for this call.
@@ -3800,7 +3676,7 @@ namespace SplineTrajectory
              * @note Computes the direct partial derivative. Output resizes automatically and reuses matching storage.
              * @pre The spline is valid.
              */
-            void energyCoefficientPartials(const Data &data, CoefficientMatrix &coefficient_partials) const
+            static void energyCoefficientPartials(const Data &data, CoefficientMatrix &coefficient_partials)
             {
                 assert(data.trajectory_.isValid());
                 coefficient_partials.setZero(data.num_segments_ * kCoefficientCount, DIM);
@@ -3828,114 +3704,6 @@ namespace SplineTrajectory
                 }
             }
 
-            /** @brief Compute partial gradient of energy w.r.t. segment durations.
-             *
-             * @param data Physical spline data borrowed for this call.
-             * @param[out] duration_partials One direct energy partial per duration, in physical seconds.
-             * @note Local coefficients are held fixed. Output resizes automatically and reuses matching storage.
-             * @pre The spline is valid.
-             */
-            void energyDurationPartials(const Data &data, Eigen::VectorXd &duration_partials) const
-            {
-                assert(data.trajectory_.isValid());
-                duration_partials.resize(data.num_segments_);
-
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    const double duration_s = data.time_segments_[segment];
-
-                    const RowVector c3 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 3);
-                    const RowVector c4 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 4);
-                    const RowVector c5 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 5);
-
-                    RowVector jerk_end = 6.0 * c3 + duration_s * (24.0 * c4 + (60.0 * duration_s) * c5);
-
-                    duration_partials(segment) = jerk_end.squaredNorm();
-                }
-            }
-
-            /** @brief Refresh cached factors and write prepared polynomial coefficients.
-             * @param[in,out] data Owned physical state borrowed only for this call; polynomial storage is prepared.
-             * @return False on factorization failure; the public spline owns invalidation and publication.
-             */
-            bool update(Data &data)
-            {
-                // Invalidate the cache before modifying any of its factors.
-                const KnotSolve previous_strategy = strategy_;
-                const int unchanged = factors_ready_ ? matchingPrefix(data.time_segments_, time_powers_) : 0;
-                factors_ready_ = false;
-                prepareWorkspace(data);
-                if (unchanged < data.num_segments_)
-                {
-                    precomputeTimePowers(data, unchanged);
-                }
-
-                if (strategy_ == KnotSolve::Scaled)
-                {
-                    const bool reuse = unchanged == data.num_segments_;
-                    factors_ready_ = scaled_system_.build(data, data.trajectory_.coefficients_, reuse);
-                    return factors_ready_;
-                }
-
-                // A strategy change invalidates the prefix, including its equilibration.
-                const int first_changed_knot = strategy_ == previous_strategy ? std::max(1, unchanged) : 1;
-                forwardSubstitute<true>(data, 1, first_changed_knot);
-                if (!forwardSubstitute<false>(data, first_changed_knot, data.num_segments_))
-                {
-                    return false;
-                }
-                backSubstitute(data, derivatives_);
-
-                // Only a complete solve can publish reusable factors.
-                factors_ready_ = true;
-                writeCoefficients<false>(data.num_segments_, data.spatial_points_,
-                                         data.trajectory_.coefficients_);
-                if (strategy_ == KnotSolve::Refined)
-                {
-                    refineCoefficients(data.num_segments_, data.trajectory_.coefficients_);
-                }
-                return true;
-            }
-
-            /** @brief Propagate gradients from coefficients/times to waypoints and boundaries (reference overload).
-             *
-             * @param data Physical spline data borrowed for this call.
-             * @param partialGradByCoeffs Input partial gradient ∂L/∂C, size (6N) × DIM.
-             * @param[in,out] grads Prepared gradients initialized with independent duration partials.
-             * @pre Input partials are finite and match the constructed spline; no input scan is performed.
-             * @note Reuses the cached factorization with the same numerical strategy as construction.
-             * @pre The spline is valid.
-             */
-            void backward(const Data &data, const CoefficientMatrix &partialGradByCoeffs, Gradients &grads)
-            {
-                if (strategy_ == KnotSolve::Scaled)
-                {
-                    scaled_system_.backward(data, partialGradByCoeffs, grads);
-                    return;
-                }
-
-                // Each segment initializes the next knot's derivative seeds.
-                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
-                if (strategy_ == KnotSolve::Refined)
-                {
-                    pullbackCoefficients<true>(data, partialGradByCoeffs, grads);
-                    solveAdjoint(data.num_segments_);
-
-                    // Reconstruct the full adjoint before taking endpoint differences.
-                    writeCoefficients<true>(data.num_segments_, partialGradByCoeffs, adjoint_coefficients_);
-                    refineCoefficients(data.num_segments_, adjoint_coefficients_, &partialGradByCoeffs);
-                    accumulateAdjoint<true>(data, grads);
-                    return;
-                }
-
-                pullbackCoefficients<false>(data, partialGradByCoeffs, grads);
-                if (data.num_segments_ > 1)
-                {
-                    solveAdjoint(data.num_segments_);
-                    accumulateAdjoint<false>(data, grads);
-                }
-            }
-
             /** @brief Evaluate the minimum-jerk duration gradient at the left endpoint.
              * @param data Physical spline satisfying the interpolation constraints.
              * @param segment Valid segment index.
@@ -3956,28 +3724,6 @@ namespace SplineTrajectory
                 return -term_jerk + term_sa - term_cv;
             }
 
-            /** @brief Write duration terms from the endpoint energy identity.
-             * @tparam Add Select accumulation or overwrite at compile time.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] grad Duration gradients in physical seconds; overwrite resizes the output,
-             *        accumulation requires matching initialized storage.
-             * @param weight Energy multiplier.
-             * @pre The spline is valid; arithmetic is representable.
-             */
-            template <bool Add>
-            void computeEnergyDurationGradient(const Data &data, Eigen::VectorXd &grad, double weight) const
-            {
-                if constexpr (!Add)
-                {
-                    grad.resize(data.num_segments_);
-                }
-
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    detail::storeGradient<Add>(grad(segment), weight * segmentDurationGradient(data, segment));
-                }
-            }
-
             /** @brief Write integration-by-parts terms at the two clamped endpoints.
              * @tparam Add Select accumulation or overwrite at compile time.
              * @param data Physical spline data borrowed for this call.
@@ -3987,8 +3733,8 @@ namespace SplineTrajectory
              * @pre The spline is valid; outputs are exclusive.
              */
             template <bool Add>
-            void computeEnergyBoundaryGradient(const Data &data, EndpointDerivatives<DIM> &start,
-                                               EndpointDerivatives<DIM> &end, double weight) const
+            static void computeEnergyBoundaryGradient(const Data &data, EndpointDerivatives<DIM> &start,
+                                               EndpointDerivatives<DIM> &end, double weight)
             {
                 if constexpr (!Add)
                 {
@@ -4017,71 +3763,6 @@ namespace SplineTrajectory
 
                 detail::storeGradient<Add>(end.v, weight * (-2.0 * snap_end.transpose()));
                 detail::storeGradient<Add>(end.a, weight * (2.0 * jerk_end.transpose()));
-            }
-
-        private:
-            /** @brief Reuse topology-dependent storage and refresh the clamped endpoint derivatives.
-             * @param data Physical spline data borrowed for this call.
-             * @note Requires validated input. Same-topology updates skip all cache resizing;
-             *       the first adjoint reuses storage prepared during construction.
-             */
-            void prepareWorkspace(const Data &data)
-            {
-                const int end_row = data.num_segments_ * kDerivativesPerKnot;
-                if (time_powers_.size() != data.time_segments_.size())
-                {
-                    resizeWorkspace(data);
-                }
-
-                // Boundary values change independently of the segment count.
-                derivatives_.row(0) = data.boundary_.start.v.transpose();
-                derivatives_.row(end_row) = data.boundary_.end.v.transpose();
-                derivatives_.row(1) = data.boundary_.start.a.transpose();
-                derivatives_.row(end_row + 1) = data.boundary_.end.a.transpose();
-            }
-
-            /** @brief Resize primal, adjoint and factor caches after a segment-count change.
-             * @param data Physical spline data borrowed for this call.
-             * @note Duration-cache size records the prepared topology and is committed last.
-             *       Allocation order is preserved; same-topology updates skip this function.
-             */
-            void resizeWorkspace(const Data &data)
-            {
-                adjoint_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
-                adjoint_coefficients_.resize(data.num_segments_ * kCoefficientCount, DIM);
-                scaled_system_.reserve(data.num_segments_);
-                derivatives_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
-                factors_.resize(data.num_segments_ - 1);
-                time_powers_.resize(data.num_segments_);
-            }
-
-            /** @brief Cache reciprocal duration powers used by assembly, Hermite maps and adjoints.
-             * @param data Physical spline data borrowed for this call.
-             * @param unchanged Length of the leading run whose cached powers are valid.
-             */
-            void precomputeTimePowers(const Data &data, int unchanged)
-            {
-                double shortest_s = data.time_segments_.front();
-                double longest_s = shortest_s;
-                for (int segment = 1; segment < unchanged; ++segment)
-                {
-                    shortest_s = std::min(shortest_s, data.time_segments_[segment]);
-                    longest_s = std::max(longest_s, data.time_segments_[segment]);
-                }
-                for (int segment = unchanged; segment < data.num_segments_; ++segment)
-                {
-                    auto &powers = time_powers_[segment];
-                    powers.h = data.time_segments_[segment];
-                    shortest_s = std::min(shortest_s, powers.h);
-                    longest_s = std::max(longest_s, powers.h);
-                    powers.h_inv = 1.0 / powers.h;
-                    powers.h2_inv = powers.h_inv * powers.h_inv;
-                    powers.h3_inv = powers.h2_inv * powers.h_inv;
-                    powers.h4_inv = powers.h3_inv * powers.h_inv;
-                    powers.h5_inv = powers.h4_inv * powers.h_inv;
-                }
-                strategy_ = detail::selectKnotSolve<kDegree, kWaypointGradientScale>(data.time_segments_,
-                                                                                     shortest_s, longest_s);
             }
 
             /** @brief Assemble one knot's stationarity equation for half the integrated squared derivative.
@@ -4127,50 +3808,6 @@ namespace SplineTrajectory
                 }
                 derivatives_.row(knot * kDerivativesPerKnot) = rhs0;
                 derivatives_.row(knot * kDerivativesPerKnot + 1) = rhs1;
-            }
-
-            /** @brief Assemble and forward-substitute a contiguous range of interior knots.
-             * @tparam Reuse Skip elimination on the unchanged prefix only.
-             * @param data Physical spline data borrowed for this call.
-             * @param first First interior knot to process.
-             * @param limit Exclusive end knot. An empty range leaves the workspace unchanged.
-             * @return False on a nonpositive or nonfinite pivot. Cached factors always succeed.
-             * @note Forward substitution is fused with assembly to avoid a separate RHS sweep.
-             */
-            template <bool Reuse>
-            bool forwardSubstitute(const Data &data, int first, int limit)
-            {
-                for (int knot = first; knot < limit; ++knot)
-                {
-                    Block diagonal;
-                    Block previous;
-                    assembleKnotSystem(data, knot, diagonal, previous);
-                    auto &factor = factors_[knot - 1];
-
-                    if constexpr (!Reuse)
-                    {
-                        const Factor *prior = knot > 1 ? &factors_[knot - 2] : nullptr;
-                        const bool success = strategy_ == KnotSolve::Refined
-                                                 ? factorizeEquilibrated(diagonal, previous, prior, factor)
-                                                 : factor.factorize(diagonal, previous, prior);
-                        if (!success)
-                        {
-                            return false;
-                        }
-                    }
-                    factor.forward(derivatives_, knot * kDerivativesPerKnot);
-                }
-                return true;
-            }
-
-            /** @brief Finish a primal or adjoint solve using the stored diagonal/coupling factors.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] values Knot-major forward-substituted RHS; receives the solution.
-             * @note Endpoint rows are preserved; the caller owns and exclusively supplies the matrix.
-             */
-            void backSubstitute(const Data &data, CoefficientMatrix &values) const
-            {
-                detail::backSubstitute<kDerivativesPerKnot>(factors_, data.num_segments_, values);
             }
 
             /** @brief Interpolate physical coefficients from primal or adjoint knot derivatives.
@@ -4311,16 +3948,6 @@ namespace SplineTrajectory
                 }
             }
 
-            /** @brief Solve for free knot adjoints with zero clamped corrections.
-             * @param segments Number of pieces in the cached factorization.
-             */
-            void solveAdjoint(int segments)
-            {
-                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
-                adjoint_.template bottomRows<kDerivativesPerKnot>().setZero();
-                detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
-            }
-
             /** @brief Upper half of the local power series determined by both endpoint states. */
             struct HighCoefficients
             {
@@ -4384,44 +4011,20 @@ namespace SplineTrajectory
                 return {coefficients.row(base + 3), coefficients.row(base + 4), coefficients.row(base + 5)};
             }
 
-            /** @brief Correct the derivative jumps while preserving both endpoint states of the full spline.
-             * @param segments Number of prepared pieces.
-             * @param[in,out] coefficients Primal or adjoint polynomial to refine in place.
-             * @param seeds Optional coefficient partials prescribing adjoint jumps. Primal jumps are zero.
-             * @note The adjoint workspace holds one correction at a time. Only the polynomial accumulates them.
+            /** @brief Add the zero-position Hermite correction for one segment.
+             * @param segment Source segment index.
+             * @param[in,out] coefficients Physical polynomial rows being refined.
              */
-            void refineCoefficients(int segments, CoefficientMatrix &coefficients,
-                                    const CoefficientMatrix *seeds = nullptr)
+            void addCorrection(int segment, CoefficientMatrix &coefficients) const
             {
-                for (int pass = 0; pass < kCorrectionPasses; ++pass)
-                {
-                    adjoint_.setZero();
-                    for (int knot = 1; knot < segments; ++knot)
-                    {
-                        if (seeds != nullptr)
-                        {
-                            const int row = knot * kDerivativesPerKnot;
-                            const int base = knot * kCoefficientCount;
-                            adjoint_.row(row) = seeds->row(base + 1);
-                            adjoint_.row(row + 1) = 0.5 * seeds->row(base + 2);
-                        }
-                        addContinuityResidual(knot, highAt(coefficients, knot - 1), highAt(coefficients, knot),
-                                              adjoint_);
-                    }
-                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
-
-                    for (int segment = 0; segment < segments; ++segment)
-                    {
-                        const auto high = zeroPositionHermite(segment);
-                        const int base = segment * kCoefficientCount;
-                        const int row = segment * kDerivativesPerKnot;
-                        coefficients.row(base + 1) += adjoint_.row(row);
-                        coefficients.row(base + 2) += 0.5 * adjoint_.row(row + 1);
-                        coefficients.row(base + 3) += high.c3;
-                        coefficients.row(base + 4) += high.c4;
-                        coefficients.row(base + 5) += high.c5;
-                    }
-                }
+                const auto high = zeroPositionHermite(segment);
+                const int base = segment * kCoefficientCount;
+                const int row = segment * kDerivativesPerKnot;
+                coefficients.row(base + 1) += adjoint_.row(row);
+                coefficients.row(base + 2) += 0.5 * adjoint_.row(row + 1);
+                coefficients.row(base + 3) += high.c3;
+                coefficients.row(base + 4) += high.c4;
+                coefficients.row(base + 5) += high.c5;
             }
 
             /** @brief Contract the adjoint polynomial with the physical endpoint variations.
@@ -4493,36 +4096,27 @@ namespace SplineTrajectory
             }
         };
 
-        /** @brief Specialized minimum-derivative numerical implementation for degree 7.
-         * @note Owns only reusable solve caches. Physical inputs and the polynomial are borrowed per call;
-         *       no pointer or reference to the enclosing spline survives a call.
+        /** @brief Degree-7 minimum-snap equations, Hermite map and physical derivatives.
+         * @note Stores derivative rows and reciprocal powers. The block solver owns the factors.
          */
         template <int DIM>
-        class SplineKernel<DIM, 7>
+        struct KnotEquations<DIM, 7>
         {
-        public:
-            using Vector = Eigen::Matrix<double, DIM, 1>;
             using RowVector = Eigen::Matrix<double, 1, DIM>;
-            static constexpr int kMatrixOptions = (DIM == 1) ? Eigen::ColMajor : Eigen::RowMajor;
-            using CoefficientMatrix = Eigen::Matrix<double, Eigen::Dynamic, DIM, kMatrixOptions>;
+            using CoefficientMatrix = typename PPolyND<DIM>::CoefficientMatrix;
 
-            static constexpr int kDimension = DIM;
-            static constexpr int kDegree = 7;
             static constexpr int kCoefficientCount = 8;
             static constexpr int kMinDerivativeOrder = 4;
-            using Polynomial = PPolyND<DIM, kCoefficientCount>;
 
             using Gradients = SplineGradients<DIM>;
 
             using Data = SplineData<DIM, 7>;
             static constexpr int kWaypointGradientScale = 10080;
 
-        private:
             // Knot-major rows: each knot's physical derivatives are adjacent in memory.
             static constexpr int kDerivativesPerKnot = 3;
             using Factor = detail::BlockLDLT3;
             using Block = typename Factor::Block;
-            std::vector<Factor> factors_;
             CoefficientMatrix derivatives_;
             CoefficientMatrix adjoint_;
             CoefficientMatrix adjoint_coefficients_;
@@ -4539,11 +4133,7 @@ namespace SplineTrajectory
                 double h7_inv;
             };
             std::vector<TimePowers> time_powers_;
-            bool factors_ready_ = false;
-            KnotSolve strategy_ = KnotSolve::Direct;
-            ScaledKnotSystem<kDegree> scaled_system_;
 
-        public:
             /** @brief Evaluate monomial bases in local physical time, through crackle.
              * @param t Local time in seconds.
              * @param[out] b_pos Position basis.
@@ -4562,15 +4152,19 @@ namespace SplineTrajectory
                                                      Eigen::Matrix<double, 1, kCoefficientCount> &b_snap,
                                                      Eigen::Matrix<double, 1, kCoefficientCount> &b_crackle)
             {
-                double t1 = t, t2 = t1 * t1, t3 = t2 * t1, t4 = t3 * t1, t5 = t4 * t1, t6 = t5 * t1,
-                       t7 = t6 * t1;
+                const double t2 = t * t;
+                const double t3 = t2 * t;
+                const double t4 = t3 * t;
+                const double t5 = t4 * t;
+                const double t6 = t5 * t;
+                const double t7 = t6 * t;
 
-                b_pos << 1, t1, t2, t3, t4, t5, t6, t7;
-                b_vel << 0, 1, 2 * t1, 3 * t2, 4 * t3, 5 * t4, 6 * t5, 7 * t6;
-                b_acc << 0, 0, 2, 6 * t1, 12 * t2, 20 * t3, 30 * t4, 42 * t5;
-                b_jerk << 0, 0, 0, 6, 24 * t1, 60 * t2, 120 * t3, 210 * t4;
-                b_snap << 0, 0, 0, 0, 24, 120 * t1, 360 * t2, 840 * t3;
-                b_crackle << 0, 0, 0, 0, 0, 120, 720 * t1, 2520 * t2;
+                b_pos << 1, t, t2, t3, t4, t5, t6, t7;
+                b_vel << 0, 1, 2 * t, 3 * t2, 4 * t3, 5 * t4, 6 * t5, 7 * t6;
+                b_acc << 0, 0, 2, 6 * t, 12 * t2, 20 * t3, 30 * t4, 42 * t5;
+                b_jerk << 0, 0, 0, 6, 24 * t, 60 * t2, 120 * t3, 210 * t4;
+                b_snap << 0, 0, 0, 0, 24, 120 * t, 360 * t2, 840 * t3;
+                b_crackle << 0, 0, 0, 0, 0, 120, 720 * t, 2520 * t2;
             }
 
             /** @brief Integrate squared snap on one segment.
@@ -4599,23 +4193,6 @@ namespace SplineTrajectory
                                      quadratic.squaredNorm() * (1.0 / 5.0) + cubic.squaredNorm() * (1.0 / 7.0));
             }
 
-            /** @brief Integrate the squared physical derivative minimized by this spline.
-             * @param data Physical spline data borrowed for this call.
-             * @return Energy in physical units; requires a successfully constructed spline.
-             */
-            double energy(const Data &data) const
-            {
-                assert(data.trajectory_.isValid());
-
-                double total_energy = 0.0;
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    total_energy += segmentEnergy(data, segment);
-                }
-
-                return total_energy;
-            }
-
             /** @brief Compute partial gradient of energy w.r.t. polynomial coefficients.
              *
              * @param data Physical spline data borrowed for this call.
@@ -4624,7 +4201,7 @@ namespace SplineTrajectory
              * @note Computes the direct partial derivative. Output resizes automatically and reuses matching storage.
              * @pre The spline is valid.
              */
-            void energyCoefficientPartials(const Data &data, CoefficientMatrix &coefficient_partials) const
+            static void energyCoefficientPartials(const Data &data, CoefficientMatrix &coefficient_partials)
             {
                 assert(data.trajectory_.isValid());
                 coefficient_partials.setZero(data.num_segments_ * kCoefficientCount, DIM);
@@ -4662,117 +4239,6 @@ namespace SplineTrajectory
                 }
             }
 
-            /** @brief Compute partial gradient of energy w.r.t. segment durations.
-             *
-             * @param data Physical spline data borrowed for this call.
-             * @param[out] duration_partials One direct energy partial per duration, in physical seconds.
-             * @note Local coefficients are held fixed. Output resizes automatically and reuses matching storage.
-             * @pre The spline is valid.
-             */
-            void energyDurationPartials(const Data &data, Eigen::VectorXd &duration_partials) const
-            {
-                assert(data.trajectory_.isValid());
-                duration_partials.resize(data.num_segments_);
-
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    const double duration_s = data.time_segments_[segment];
-
-                    const RowVector c4 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 4);
-                    const RowVector c5 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 5);
-                    const RowVector c6 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 6);
-                    const RowVector c7 = data.trajectory_.coefficients_.row(segment * kCoefficientCount + 7);
-
-                    RowVector snap_end =
-                        24.0 * c4 +
-                        duration_s * (120.0 * c5 + duration_s * (360.0 * c6 + (840.0 * duration_s) * c7));
-
-                    duration_partials(segment) = snap_end.squaredNorm();
-                }
-            }
-
-            /** @brief Refresh cached factors and write prepared polynomial coefficients.
-             * @param[in,out] data Owned physical state borrowed only for this call; polynomial storage is prepared.
-             * @return False on factorization failure; the public spline owns invalidation and publication.
-             */
-            bool update(Data &data)
-            {
-                // Invalidate the cache before modifying any of its factors.
-                const KnotSolve previous_strategy = strategy_;
-                const int unchanged = factors_ready_ ? matchingPrefix(data.time_segments_, time_powers_) : 0;
-                factors_ready_ = false;
-                prepareWorkspace(data);
-                if (unchanged < data.num_segments_)
-                {
-                    precomputeTimePowers(data, unchanged);
-                }
-
-                if (strategy_ == KnotSolve::Scaled)
-                {
-                    const bool reuse = unchanged == data.num_segments_;
-                    factors_ready_ = scaled_system_.build(data, data.trajectory_.coefficients_, reuse);
-                    return factors_ready_;
-                }
-
-                // A strategy change invalidates the prefix, including its equilibration.
-                const int first_changed_knot = strategy_ == previous_strategy ? std::max(1, unchanged) : 1;
-                forwardSubstitute<true>(data, 1, first_changed_knot);
-                if (!forwardSubstitute<false>(data, first_changed_knot, data.num_segments_))
-                {
-                    return false;
-                }
-                backSubstitute(data, derivatives_);
-
-                // Only a complete solve can publish reusable factors.
-                factors_ready_ = true;
-                writeCoefficients<false>(data.num_segments_, data.spatial_points_,
-                                         data.trajectory_.coefficients_);
-                if (strategy_ == KnotSolve::Refined)
-                {
-                    refineCoefficients(data.num_segments_, data.trajectory_.coefficients_);
-                }
-                return true;
-            }
-
-            /** @brief Propagate gradients from coefficients/times to waypoints and boundaries (reference overload).
-             *
-             * @param data Physical spline data borrowed for this call.
-             * @param partialGradByCoeffs Input partial gradient ∂L/∂C, size (8N) × DIM.
-             * @param[in,out] grads Prepared gradients initialized with independent duration partials.
-             * @pre Input partials are finite and match the constructed spline; no input scan is performed.
-             * @note Reuses the cached factorization with the same numerical strategy as construction.
-             * @pre The spline is valid.
-             */
-            void backward(const Data &data, const CoefficientMatrix &partialGradByCoeffs, Gradients &grads)
-            {
-                if (strategy_ == KnotSolve::Scaled)
-                {
-                    scaled_system_.backward(data, partialGradByCoeffs, grads);
-                    return;
-                }
-
-                // Each segment initializes the next knot's derivative seeds.
-                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
-                if (strategy_ == KnotSolve::Refined)
-                {
-                    pullbackCoefficients<true>(data, partialGradByCoeffs, grads);
-                    solveAdjoint(data.num_segments_);
-
-                    // Reconstruct the full adjoint before taking endpoint differences.
-                    writeCoefficients<true>(data.num_segments_, partialGradByCoeffs, adjoint_coefficients_);
-                    refineCoefficients(data.num_segments_, adjoint_coefficients_, &partialGradByCoeffs);
-                    accumulateAdjoint<true>(data, grads);
-                    return;
-                }
-
-                pullbackCoefficients<false>(data, partialGradByCoeffs, grads);
-                if (data.num_segments_ > 1)
-                {
-                    solveAdjoint(data.num_segments_);
-                    accumulateAdjoint<false>(data, grads);
-                }
-            }
-
             /** @brief Evaluate the minimum-snap duration gradient at the left endpoint.
              * @param data Physical spline satisfying the interpolation constraints.
              * @param segment Valid segment index.
@@ -4797,28 +4263,6 @@ namespace SplineTrajectory
                 return -term_snap + term_cj - term_pa + term_dv;
             }
 
-            /** @brief Write duration terms from the endpoint energy identity.
-             * @tparam Add Select accumulation or overwrite at compile time.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] grad Duration gradients in physical seconds; overwrite resizes the output,
-             *        accumulation requires matching initialized storage.
-             * @param weight Energy multiplier.
-             * @pre The spline is valid; arithmetic is representable.
-             */
-            template <bool Add>
-            void computeEnergyDurationGradient(const Data &data, Eigen::VectorXd &grad, double weight) const
-            {
-                if constexpr (!Add)
-                {
-                    grad.resize(data.num_segments_);
-                }
-
-                for (int segment = 0; segment < data.num_segments_; ++segment)
-                {
-                    detail::storeGradient<Add>(grad(segment), weight * segmentDurationGradient(data, segment));
-                }
-            }
-
             /** @brief Write integration-by-parts terms at the two clamped endpoints.
              * @tparam Add Select accumulation or overwrite at compile time.
              * @param data Physical spline data borrowed for this call.
@@ -4828,8 +4272,8 @@ namespace SplineTrajectory
              * @pre The spline is valid; outputs are exclusive.
              */
             template <bool Add>
-            void computeEnergyBoundaryGradient(const Data &data, EndpointDerivatives<DIM> &start,
-                                               EndpointDerivatives<DIM> &end, double weight) const
+            static void computeEnergyBoundaryGradient(const Data &data, EndpointDerivatives<DIM> &start,
+                                               EndpointDerivatives<DIM> &end, double weight)
             {
                 // Evaluate the start-boundary terms at local time zero.
                 const RowVector c4_first = data.trajectory_.coefficients_.row(4);
@@ -4860,75 +4304,6 @@ namespace SplineTrajectory
                 detail::storeGradient<Add>(end.v, weight * (2.0 * pop_end.transpose()));
                 detail::storeGradient<Add>(end.a, weight * (-2.0 * crackle_end.transpose()));
                 detail::storeGradient<Add>(end.j, weight * (2.0 * snap_end.transpose()));
-            }
-
-        private:
-            /** @brief Reuse topology-dependent storage and refresh the clamped endpoint derivatives.
-             * @param data Physical spline data borrowed for this call.
-             * @note Requires validated input. Same-topology updates skip all cache resizing;
-             *       the first adjoint reuses storage prepared during construction.
-             */
-            void prepareWorkspace(const Data &data)
-            {
-                const int end_row = data.num_segments_ * kDerivativesPerKnot;
-                if (time_powers_.size() != data.time_segments_.size())
-                {
-                    resizeWorkspace(data);
-                }
-
-                // Boundary values change independently of the segment count.
-                derivatives_.row(0) = data.boundary_.start.v.transpose();
-                derivatives_.row(end_row) = data.boundary_.end.v.transpose();
-                derivatives_.row(1) = data.boundary_.start.a.transpose();
-                derivatives_.row(end_row + 1) = data.boundary_.end.a.transpose();
-                derivatives_.row(2) = data.boundary_.start.j.transpose();
-                derivatives_.row(end_row + 2) = data.boundary_.end.j.transpose();
-            }
-
-            /** @brief Resize primal, adjoint and factor caches after a segment-count change.
-             * @param data Physical spline data borrowed for this call.
-             * @note Duration-cache size records the prepared topology and is committed last.
-             *       Allocation order is preserved; same-topology updates skip this function.
-             */
-            void resizeWorkspace(const Data &data)
-            {
-                adjoint_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
-                adjoint_coefficients_.resize(data.num_segments_ * kCoefficientCount, DIM);
-                scaled_system_.reserve(data.num_segments_);
-                derivatives_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
-                factors_.resize(data.num_segments_ - 1);
-                time_powers_.resize(data.num_segments_);
-            }
-
-            /** @brief Cache reciprocal duration powers used by assembly, Hermite maps and adjoints.
-             * @param data Physical spline data borrowed for this call.
-             * @param unchanged Length of the leading run whose cached powers are valid.
-             */
-            void precomputeTimePowers(const Data &data, int unchanged)
-            {
-                double shortest_s = data.time_segments_.front();
-                double longest_s = shortest_s;
-                for (int segment = 1; segment < unchanged; ++segment)
-                {
-                    shortest_s = std::min(shortest_s, data.time_segments_[segment]);
-                    longest_s = std::max(longest_s, data.time_segments_[segment]);
-                }
-                for (int segment = unchanged; segment < data.num_segments_; ++segment)
-                {
-                    auto &powers = time_powers_[segment];
-                    powers.h = data.time_segments_[segment];
-                    shortest_s = std::min(shortest_s, powers.h);
-                    longest_s = std::max(longest_s, powers.h);
-                    powers.h_inv = 1.0 / powers.h;
-                    powers.h2_inv = powers.h_inv * powers.h_inv;
-                    powers.h3_inv = powers.h2_inv * powers.h_inv;
-                    powers.h4_inv = powers.h3_inv * powers.h_inv;
-                    powers.h5_inv = powers.h4_inv * powers.h_inv;
-                    powers.h6_inv = powers.h5_inv * powers.h_inv;
-                    powers.h7_inv = powers.h6_inv * powers.h_inv;
-                }
-                strategy_ = detail::selectKnotSolve<kDegree, kWaypointGradientScale>(data.time_segments_,
-                                                                                     shortest_s, longest_s);
             }
 
             /** @brief Assemble one knot's stationarity equation for half the integrated squared derivative.
@@ -4993,50 +4368,6 @@ namespace SplineTrajectory
                 derivatives_.row(knot * kDerivativesPerKnot) = rhs0;
                 derivatives_.row(knot * kDerivativesPerKnot + 1) = rhs1;
                 derivatives_.row(knot * kDerivativesPerKnot + 2) = rhs2;
-            }
-
-            /** @brief Assemble and forward-substitute a contiguous range of interior knots.
-             * @tparam Reuse Skip elimination on the unchanged prefix only.
-             * @param data Physical spline data borrowed for this call.
-             * @param first First interior knot to process.
-             * @param limit Exclusive end knot. An empty range leaves the workspace unchanged.
-             * @return False on a nonpositive or nonfinite pivot. Cached factors always succeed.
-             * @note Forward substitution is fused with assembly to avoid a separate RHS sweep.
-             */
-            template <bool Reuse>
-            bool forwardSubstitute(const Data &data, int first, int limit)
-            {
-                for (int knot = first; knot < limit; ++knot)
-                {
-                    Block diagonal;
-                    Block previous;
-                    assembleKnotSystem(data, knot, diagonal, previous);
-                    auto &factor = factors_[knot - 1];
-
-                    if constexpr (!Reuse)
-                    {
-                        const Factor *prior = knot > 1 ? &factors_[knot - 2] : nullptr;
-                        const bool success = strategy_ == KnotSolve::Refined
-                                                 ? factorizeEquilibrated(diagonal, previous, prior, factor)
-                                                 : factor.factorize(diagonal, previous, prior);
-                        if (!success)
-                        {
-                            return false;
-                        }
-                    }
-                    factor.forward(derivatives_, knot * kDerivativesPerKnot);
-                }
-                return true;
-            }
-
-            /** @brief Finish a primal or adjoint solve using the stored diagonal/coupling factors.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] values Knot-major forward-substituted RHS; receives the solution.
-             * @note Endpoint rows are preserved; the caller owns and exclusively supplies the matrix.
-             */
-            void backSubstitute(const Data &data, CoefficientMatrix &values) const
-            {
-                detail::backSubstitute<kDerivativesPerKnot>(factors_, data.num_segments_, values);
             }
 
             /** @brief Interpolate physical coefficients from primal or adjoint knot derivatives.
@@ -5211,16 +4542,6 @@ namespace SplineTrajectory
                 }
             }
 
-            /** @brief Solve for free knot adjoints with zero clamped corrections.
-             * @param segments Number of pieces in the cached factorization.
-             */
-            void solveAdjoint(int segments)
-            {
-                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
-                adjoint_.template bottomRows<kDerivativesPerKnot>().setZero();
-                detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
-            }
-
             /** @brief Upper half of the local power series determined by both endpoint states. */
             struct HighCoefficients
             {
@@ -5300,47 +4621,22 @@ namespace SplineTrajectory
                         coefficients.row(base + 7)};
             }
 
-            /** @brief Correct the derivative jumps while preserving both endpoint states of the full spline.
-             * @param segments Number of prepared pieces.
-             * @param[in,out] coefficients Primal or adjoint polynomial to refine in place.
-             * @param seeds Optional coefficient partials prescribing adjoint jumps. Primal jumps are zero.
-             * @note The adjoint workspace holds one correction at a time. Only the polynomial accumulates them.
+            /** @brief Add the zero-position Hermite correction for one segment.
+             * @param segment Source segment index.
+             * @param[in,out] coefficients Physical polynomial rows being refined.
              */
-            void refineCoefficients(int segments, CoefficientMatrix &coefficients,
-                                    const CoefficientMatrix *seeds = nullptr)
+            void addCorrection(int segment, CoefficientMatrix &coefficients) const
             {
-                for (int pass = 0; pass < kCorrectionPasses; ++pass)
-                {
-                    adjoint_.setZero();
-                    for (int knot = 1; knot < segments; ++knot)
-                    {
-                        if (seeds != nullptr)
-                        {
-                            const int row = knot * kDerivativesPerKnot;
-                            const int base = knot * kCoefficientCount;
-                            adjoint_.row(row) = seeds->row(base + 1);
-                            adjoint_.row(row + 1) = 0.5 * seeds->row(base + 2);
-                            adjoint_.row(row + 2) = (1.0 / 6.0) * seeds->row(base + 3);
-                        }
-                        addContinuityResidual(knot, highAt(coefficients, knot - 1), highAt(coefficients, knot),
-                                              adjoint_);
-                    }
-                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
-
-                    for (int segment = 0; segment < segments; ++segment)
-                    {
-                        const auto high = zeroPositionHermite(segment);
-                        const int base = segment * kCoefficientCount;
-                        const int row = segment * kDerivativesPerKnot;
-                        coefficients.row(base + 1) += adjoint_.row(row);
-                        coefficients.row(base + 2) += 0.5 * adjoint_.row(row + 1);
-                        coefficients.row(base + 3) += (1.0 / 6.0) * adjoint_.row(row + 2);
-                        coefficients.row(base + 4) += high.c4;
-                        coefficients.row(base + 5) += high.c5;
-                        coefficients.row(base + 6) += high.c6;
-                        coefficients.row(base + 7) += high.c7;
-                    }
-                }
+                const auto high = zeroPositionHermite(segment);
+                const int base = segment * kCoefficientCount;
+                const int row = segment * kDerivativesPerKnot;
+                coefficients.row(base + 1) += adjoint_.row(row);
+                coefficients.row(base + 2) += 0.5 * adjoint_.row(row + 1);
+                coefficients.row(base + 3) += (1.0 / 6.0) * adjoint_.row(row + 2);
+                coefficients.row(base + 4) += high.c4;
+                coefficients.row(base + 5) += high.c5;
+                coefficients.row(base + 6) += high.c6;
+                coefficients.row(base + 7) += high.c7;
             }
 
             /** @brief Contract the adjoint polynomial with the physical endpoint variations.
@@ -5424,6 +4720,281 @@ namespace SplineTrajectory
                 }
             }
         };
+
+        /** @brief Block solve shared by minimum-jerk and minimum-snap interpolation.
+         * @tparam DIM Spatial dimension. Each coordinate uses the same factors.
+         * @tparam Degree Five or seven. The cubic specialization uses scalar elimination.
+         * @note Only the solve schedule and cache lifetime are shared. KnotEquations supplies
+         *       the degree-specific matrix, Hermite coefficients, energy and endpoint forces.
+         */
+        template <int DIM, int Degree>
+        class SplineKernel
+        {
+        public:
+            using Equations = KnotEquations<DIM, Degree>;
+            using Data = SplineData<DIM, Degree>;
+            using Gradients = SplineGradients<DIM>;
+            using CoefficientMatrix = typename Data::CoefficientMatrix;
+            static constexpr int kWaypointGradientScale = Equations::kWaypointGradientScale;
+
+            /** @brief Refresh cached factors and write prepared polynomial coefficients.
+             * @param[in,out] data Owned physical state borrowed only for this call; polynomial storage is prepared.
+             * @return False on factorization failure; the public spline owns invalidation and publication.
+             */
+            bool update(Data &data)
+            {
+                // Invalidate the cache before modifying any of its factors.
+                const KnotSolve previous_strategy = strategy_;
+                const int unchanged =
+                    factors_ready_ ? matchingPrefix(data.time_segments_, equations_.time_powers_) : 0;
+                factors_ready_ = false;
+                prepareWorkspace(data);
+                if (unchanged < data.num_segments_)
+                {
+                    precomputeTimePowers(data, unchanged);
+                }
+
+                auto &coefficients = data.trajectory_.coefficients_;
+                if (strategy_ == KnotSolve::Scaled)
+                {
+                    const bool reuse = unchanged == data.num_segments_;
+                    factors_ready_ = scaled_system_.build(data, coefficients, reuse);
+                    return factors_ready_;
+                }
+
+                // A strategy change invalidates the prefix, including its equilibration.
+                const int first_changed_knot = strategy_ == previous_strategy ? std::max(1, unchanged) : 1;
+                forwardSubstitute<true>(data, 1, first_changed_knot);
+                if (!forwardSubstitute<false>(data, first_changed_knot, data.num_segments_))
+                {
+                    return false;
+                }
+                detail::backSubstitute<kDerivativesPerKnot>(factors_, data.num_segments_,
+                                                            equations_.derivatives_);
+
+                // Only a complete solve can publish reusable factors.
+                factors_ready_ = true;
+                equations_.template writeCoefficients<false>(data.num_segments_, data.spatial_points_,
+                                                             coefficients);
+                if (strategy_ == KnotSolve::Refined)
+                {
+                    refineCoefficients(data.num_segments_, coefficients);
+                }
+                return true;
+            }
+
+            /** @brief Propagate local coefficient partials back to physical knot variables.
+             *
+             * @param data Physical spline data borrowed for this call.
+             * @param coefficient_partials Input partial gradient ∂L/∂C, size (N * kCoefficientCount) × DIM.
+             * @param[in,out] grads Prepared gradients initialized with independent duration partials.
+             * @pre Input partials are finite and match the constructed spline; no input scan is performed.
+             * @note Reuses the cached factorization with the same numerical strategy as construction.
+             * @pre The spline is valid.
+             */
+            void backward(const Data &data, const CoefficientMatrix &coefficient_partials, Gradients &grads)
+            {
+                if (strategy_ == KnotSolve::Scaled)
+                {
+                    scaled_system_.backward(data, coefficient_partials, grads);
+                    return;
+                }
+
+                // Each segment initializes the next knot's derivative seeds.
+                equations_.adjoint_.template topRows<kDerivativesPerKnot>().setZero();
+                if (strategy_ == KnotSolve::Refined)
+                {
+                    equations_.template pullbackCoefficients<true>(data, coefficient_partials, grads);
+                    solveAdjoint(data.num_segments_);
+
+                    // Reconstruct the full adjoint before taking endpoint differences.
+                    auto &dual = equations_.adjoint_coefficients_;
+                    equations_.template writeCoefficients<true>(data.num_segments_, coefficient_partials, dual);
+                    refineCoefficients(data.num_segments_, dual, &coefficient_partials);
+                    equations_.template accumulateAdjoint<true>(data, grads);
+                    return;
+                }
+
+                equations_.template pullbackCoefficients<false>(data, coefficient_partials, grads);
+                if (data.num_segments_ > 1)
+                {
+                    solveAdjoint(data.num_segments_);
+                    equations_.template accumulateAdjoint<false>(data, grads);
+                }
+            }
+
+        private:
+            using Factor = typename Equations::Factor;
+            using Block = typename Factor::Block;
+            static constexpr int kCoefficientCount = Degree + 1;
+            static constexpr int kDerivativesPerKnot = Equations::kDerivativesPerKnot;
+
+            Equations equations_;
+            std::vector<Factor> factors_;
+            ScaledKnotSystem<Degree> scaled_system_;
+            KnotSolve strategy_ = KnotSolve::Direct;
+            bool factors_ready_ = false;
+
+            /** @brief Reuse topology-dependent storage and refresh the clamped endpoint derivatives.
+             * @param data Physical spline data borrowed for this call.
+             * @note Requires validated input. Same-topology updates skip all cache resizing;
+             *       the first adjoint reuses storage prepared during construction.
+             */
+            void prepareWorkspace(const Data &data)
+            {
+                const int end_row = data.num_segments_ * kDerivativesPerKnot;
+                if (equations_.time_powers_.size() != data.time_segments_.size())
+                {
+                    resizeWorkspace(data);
+                }
+
+                // Boundary values change independently of the segment count.
+                auto &derivatives = equations_.derivatives_;
+                derivatives.row(0) = data.boundary_.start.v.transpose();
+                derivatives.row(end_row) = data.boundary_.end.v.transpose();
+                derivatives.row(1) = data.boundary_.start.a.transpose();
+                derivatives.row(end_row + 1) = data.boundary_.end.a.transpose();
+                if constexpr (Degree == 7)
+                {
+                    derivatives.row(2) = data.boundary_.start.j.transpose();
+                    derivatives.row(end_row + 2) = data.boundary_.end.j.transpose();
+                }
+            }
+
+            /** @brief Resize primal, adjoint and factor caches after a segment-count change.
+             * @param data Physical spline data borrowed for this call.
+             * @note Duration-cache size records the prepared topology and is committed last.
+             *       Allocation order is preserved; same-topology updates skip this function.
+             */
+            void resizeWorkspace(const Data &data)
+            {
+                equations_.adjoint_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
+                equations_.adjoint_coefficients_.resize(data.num_segments_ * kCoefficientCount, DIM);
+                scaled_system_.reserve(data.num_segments_);
+                equations_.derivatives_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
+                factors_.resize(data.num_segments_ - 1);
+                equations_.time_powers_.resize(data.num_segments_);
+            }
+
+            /** @brief Cache reciprocal duration powers used by assembly, Hermite maps and adjoints.
+             * @param data Physical spline data borrowed for this call.
+             * @param unchanged Length of the leading run whose cached powers are valid.
+             */
+            void precomputeTimePowers(const Data &data, int unchanged)
+            {
+                double shortest_s = data.time_segments_.front();
+                double longest_s = shortest_s;
+                for (int segment = 1; segment < unchanged; ++segment)
+                {
+                    shortest_s = std::min(shortest_s, data.time_segments_[segment]);
+                    longest_s = std::max(longest_s, data.time_segments_[segment]);
+                }
+                for (int segment = unchanged; segment < data.num_segments_; ++segment)
+                {
+                    auto &powers = equations_.time_powers_[segment];
+                    powers.h = data.time_segments_[segment];
+                    shortest_s = std::min(shortest_s, powers.h);
+                    longest_s = std::max(longest_s, powers.h);
+                    powers.h_inv = 1.0 / powers.h;
+                    powers.h2_inv = powers.h_inv * powers.h_inv;
+                    powers.h3_inv = powers.h2_inv * powers.h_inv;
+                    powers.h4_inv = powers.h3_inv * powers.h_inv;
+                    powers.h5_inv = powers.h4_inv * powers.h_inv;
+                    if constexpr (Degree == 7)
+                    {
+                        powers.h6_inv = powers.h5_inv * powers.h_inv;
+                        powers.h7_inv = powers.h6_inv * powers.h_inv;
+                    }
+                }
+                strategy_ = detail::selectKnotSolve<Degree, kWaypointGradientScale>(data.time_segments_,
+                                                                                    shortest_s, longest_s);
+            }
+
+            /** @brief Assemble and forward-substitute a contiguous range of interior knots.
+             * @tparam Reuse Skip elimination on the unchanged prefix only.
+             * @param data Physical spline data borrowed for this call.
+             * @param first First interior knot to process.
+             * @param limit Exclusive end knot. An empty range leaves the workspace unchanged.
+             * @return False on a nonpositive or nonfinite pivot. Cached factors always succeed.
+             * @note Forward substitution is fused with assembly to avoid a separate RHS sweep.
+             */
+            template <bool Reuse>
+            bool forwardSubstitute(const Data &data, int first, int limit)
+            {
+                for (int knot = first; knot < limit; ++knot)
+                {
+                    Block diagonal;
+                    Block previous;
+                    equations_.assembleKnotSystem(data, knot, diagonal, previous);
+                    auto &factor = factors_[knot - 1];
+
+                    if constexpr (!Reuse)
+                    {
+                        const Factor *prior = knot > 1 ? &factors_[knot - 2] : nullptr;
+                        const bool success = strategy_ == KnotSolve::Refined
+                                                 ? factorizeEquilibrated(diagonal, previous, prior, factor)
+                                                 : factor.factorize(diagonal, previous, prior);
+                        if (!success)
+                        {
+                            return false;
+                        }
+                    }
+                    factor.forward(equations_.derivatives_, knot * kDerivativesPerKnot);
+                }
+                return true;
+            }
+
+            /** @brief Solve for free knot adjoints with zero clamped corrections.
+             * @param segments Number of pieces in the cached factorization.
+             */
+            void solveAdjoint(int segments)
+            {
+                equations_.adjoint_.template topRows<kDerivativesPerKnot>().setZero();
+                equations_.adjoint_.template bottomRows<kDerivativesPerKnot>().setZero();
+                detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, equations_.adjoint_);
+            }
+
+            /** @brief Correct the derivative jumps while preserving both endpoint states of the full spline.
+             * @param segments Number of prepared pieces.
+             * @param[in,out] coefficients Primal or adjoint polynomial to refine in place.
+             * @param seeds Optional coefficient partials prescribing adjoint jumps. Primal jumps are zero.
+             * @note The adjoint workspace holds one correction at a time. Only the polynomial accumulates them.
+             *       Keep the two correction sweeps out of the direct solve and its callers.
+             */
+            EIGEN_DONT_INLINE void refineCoefficients(int segments, CoefficientMatrix &coefficients,
+                                                      const CoefficientMatrix *seeds = nullptr)
+            {
+                auto &residual = equations_.adjoint_;
+                for (int pass = 0; pass < kCorrectionPasses; ++pass)
+                {
+                    residual.setZero();
+                    for (int knot = 1; knot < segments; ++knot)
+                    {
+                        if (seeds != nullptr)
+                        {
+                            const int row = knot * kDerivativesPerKnot;
+                            const int base = knot * kCoefficientCount;
+                            residual.row(row) = seeds->row(base + 1);
+                            residual.row(row + 1) = 0.5 * seeds->row(base + 2);
+                            if constexpr (Degree == 7)
+                            {
+                                residual.row(row + 2) = (1.0 / 6.0) * seeds->row(base + 3);
+                            }
+                        }
+                        const auto left = Equations::highAt(coefficients, knot - 1);
+                        const auto right = Equations::highAt(coefficients, knot);
+                        equations_.addContinuityResidual(knot, left, right, residual);
+                    }
+                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, residual);
+
+                    for (int segment = 0; segment < segments; ++segment)
+                    {
+                        equations_.addCorrection(segment, coefficients);
+                    }
+                }
+            }
+        };
+
     } // namespace detail
 
     /** @brief Minimum-derivative interpolation with a shared interface and specialized O(N) kernels.
@@ -5473,6 +5044,7 @@ namespace SplineTrajectory
         friend class SplineOptimizer;
         using Data = detail::SplineData<DIM, DEGREE>;
         using Kernel = detail::SplineKernel<DIM, DEGREE>;
+        using Equations = typename Kernel::Equations;
         Data data_;
         Kernel kernel_;
 
@@ -5683,7 +5255,7 @@ namespace SplineTrajectory
                                                  Eigen::Matrix<double, 1, kCoefficientCount> &b_snap,
                                                  Eigen::Matrix<double, 1, kCoefficientCount> &b_crackle)
         {
-            Kernel::computeBasisFunctions(t, b_pos, b_vel, b_acc, b_jerk, b_snap, b_crackle);
+            Equations::computeBasisFunctions(t, b_pos, b_vel, b_acc, b_jerk, b_snap, b_crackle);
         }
 
         /** @brief Integrate the squared minimum physical derivative.
@@ -5691,19 +5263,25 @@ namespace SplineTrajectory
          */
         double energy() const
         {
-            return kernel_.energy(data_);
+            assert(isValid());
+            double total = 0.0;
+            for (int segment = 0; segment < data_.num_segments_; ++segment)
+            {
+                total += Equations::segmentEnergy(data_, segment);
+            }
+            return total;
         }
 
         /** @brief Compute partial gradient of energy w.r.t. polynomial coefficients.
          *
-         * @param[out] gdC Overwritten partial gradient ∂E/∂C, size (num_segments * kCoefficientCount) × DIM.
+         * @param[out] coefficient_partials Overwritten partial gradient ∂E/∂C, size (num_segments * kCoefficientCount) × DIM.
          *         Rows follow the same piece-major ascending-power order as coefficients(). Durations are held fixed.
          * @note Computes the direct partial derivative. Output resizes automatically and reuses matching storage.
          * @pre The spline is valid.
          */
-        void energyCoefficientPartials(CoefficientMatrix &gdC) const
+        void energyCoefficientPartials(CoefficientMatrix &coefficient_partials) const
         {
-            kernel_.energyCoefficientPartials(data_, gdC);
+            Equations::energyCoefficientPartials(data_, coefficient_partials);
         }
 
         /** @brief Allocate direct energy coefficient partials.
@@ -5711,21 +5289,30 @@ namespace SplineTrajectory
          */
         CoefficientMatrix energyCoefficientPartials() const
         {
-            CoefficientMatrix gdC;
-            energyCoefficientPartials(gdC);
-            return gdC;
+            CoefficientMatrix coefficient_partials;
+            energyCoefficientPartials(coefficient_partials);
+            return coefficient_partials;
         }
 
         /** @brief Compute partial gradient of energy w.r.t. segment durations.
          *
-         * @param[out] gdT Overwritten partial gradient ∂E/∂T, size num_segments.
+         * @param[out] duration_partials Overwritten partial gradient ∂E/∂T, size num_segments.
          *         Element i is the direct partial derivative w.r.t. T[i].
          * @note Local coefficients are held fixed. Output resizes automatically and reuses matching storage.
          * @pre The spline is valid.
          */
-        void energyDurationPartials(Eigen::VectorXd &gdT) const
+        void energyDurationPartials(Eigen::VectorXd &duration_partials) const
         {
-            kernel_.energyDurationPartials(data_, gdT);
+            assert(isValid());
+            duration_partials.resize(data_.num_segments_);
+            for (int segment = 0; segment < data_.num_segments_; ++segment)
+            {
+                // Hold this piece's coefficients fixed even when a neighboring piece shares the knot.
+                const double duration_s = data_.time_segments_[segment];
+                const auto end = data_.trajectory_.template evaluateSegmentHorner<kCoefficientCount>(
+                    segment, duration_s, kMinDerivativeOrder);
+                duration_partials(segment) = end.squaredNorm();
+            }
         }
 
         /** @brief Allocate direct energy duration partials.
@@ -5733,9 +5320,9 @@ namespace SplineTrajectory
          */
         Eigen::VectorXd energyDurationPartials() const
         {
-            Eigen::VectorXd gdT;
-            energyDurationPartials(gdT);
-            return gdT;
+            Eigen::VectorXd duration_partials;
+            energyDurationPartials(duration_partials);
+            return duration_partials;
         }
 
         /** @brief Compute full gradient of energy w.r.t. segment durations.
@@ -5748,7 +5335,11 @@ namespace SplineTrajectory
         void energyDurationGradient(Eigen::VectorXd &grad) const
         {
             assert(data_.trajectory_.isValid());
-            kernel_.template computeEnergyDurationGradient<false>(data_, grad, 1.0);
+            grad.resize(data_.num_segments_);
+            for (int segment = 0; segment < data_.num_segments_; ++segment)
+            {
+                grad(segment) = Equations::segmentDurationGradient(data_, segment);
+            }
         }
 
         /** @brief Allocate total energy duration gradients.
@@ -5769,7 +5360,19 @@ namespace SplineTrajectory
         void energyWaypointGradient(WaypointMatrix &grad) const
         {
             assert(data_.trajectory_.isValid());
-            detail::computeEnergyWaypointGradient<Kernel::kWaypointGradientScale>(data_.trajectory_, grad, 1.0);
+            const int segments = data_.num_segments_;
+            const auto &coefficients = data_.trajectory_.coefficients();
+            grad.resize(segments + 1, DIM);
+
+            // Integration by parts gives a jump in the highest derivative, with zero exterior traces.
+            RowVector previous = RowVector::Zero();
+            for (int segment = 0; segment < segments; ++segment)
+            {
+                const RowVector current = coefficients.row((segment + 1) * kCoefficientCount - 1);
+                grad.row(segment) = Kernel::kWaypointGradientScale * (current - previous);
+                previous = current;
+            }
+            grad.row(segments) = -Kernel::kWaypointGradientScale * previous;
         }
 
         /** @brief Allocate total energy waypoint gradients.
@@ -5791,7 +5394,7 @@ namespace SplineTrajectory
         void energyBoundaryGradient(BoundaryConditions<DIM> &grad) const
         {
             assert(data_.trajectory_.isValid());
-            kernel_.template computeEnergyBoundaryGradient<false>(data_, grad.start, grad.end, 1.0);
+            Equations::template computeEnergyBoundaryGradient<false>(data_, grad.start, grad.end, 1.0);
         }
 
         /** @brief Return energy gradients w.r.t. boundary velocity, acceleration and jerk only.
@@ -5830,11 +5433,7 @@ namespace SplineTrajectory
         void energyGradient(Gradients &grads) const
         {
             assert(data_.trajectory_.isValid());
-            detail::computeEnergyWaypointGradient<Kernel::kWaypointGradientScale>(data_.trajectory_,
-                                                                                  grads.waypoints, 1.0);
-            kernel_.template computeEnergyDurationGradient<false>(data_, grads.durations, 1.0);
-            kernel_.template computeEnergyBoundaryGradient<false>(data_, grads.boundary.start,
-                                                                  grads.boundary.end, 1.0);
+            evaluateEnergyGradient<false, false>(grads, 1.0);
         }
 
         /** @brief Compute the spline energy and its complete physical gradient in one segment sweep.
@@ -5846,9 +5445,7 @@ namespace SplineTrajectory
         double energyAndGradient(Gradients &grads) const
         {
             assert(data_.trajectory_.isValid());
-            grads.waypoints.resize(data_.num_segments_ + 1, DIM);
-            grads.durations.resize(data_.num_segments_);
-            return evaluateEnergyAndGradient<false>(grads, 1.0);
+            return evaluateEnergyGradient<false, true>(grads, 1.0);
         }
 
         /** @brief Add weighted physical gradients while computing the associated energy.
@@ -5860,7 +5457,7 @@ namespace SplineTrajectory
         double energyAndGradientAdd(Gradients &grads, double weight = 1.0) const
         {
             assert(data_.trajectory_.isValid());
-            return evaluateEnergyAndGradient<true>(grads, weight);
+            return evaluateEnergyGradient<true, true>(grads, weight);
         }
 
         /** @brief Add weighted minimum-derivative energy gradients to existing physical partials.
@@ -5872,65 +5469,67 @@ namespace SplineTrajectory
         void energyGradientAdd(Gradients &grads, double weight = 1.0) const
         {
             assert(data_.trajectory_.isValid());
-            detail::computeEnergyWaypointGradient<Kernel::kWaypointGradientScale, true>(
-                data_.trajectory_, grads.waypoints, weight);
-            kernel_.template computeEnergyDurationGradient<true>(data_, grads.durations, weight);
-            kernel_.template computeEnergyBoundaryGradient<true>(data_, grads.boundary.start,
-                                                                 grads.boundary.end, weight);
+            evaluateEnergyGradient<true, false>(grads, weight);
         }
 
         /** @brief Propagate gradients from coefficients/times to waypoints and boundaries.
          *
-         * @param partialGradByCoeffs Input partial gradient ∂L/∂C, size (N*kCoefficientCount) × DIM.
-         * @param partialGradByTimes  Input partial gradient ∂L/∂T, size N.
+         * @param coefficient_partials Input partial gradient ∂L/∂C, size (N*kCoefficientCount) × DIM.
+         * @param duration_partials  Input partial gradient ∂L/∂T, size N.
          * @return Gradients Structure containing:
          *       - waypoints: gradient w.r.t. all waypoints, size (N+1) × DIM
          *       - durations: gradient w.r.t. physical segment durations, size N
          *       - boundary: gradients w.r.t. supported endpoint derivatives
          */
-        Gradients backward(const CoefficientMatrix &partialGradByCoeffs,
-                           const Eigen::VectorXd &partialGradByTimes)
+        Gradients backward(const CoefficientMatrix &coefficient_partials,
+                           const Eigen::VectorXd &duration_partials)
         {
             Gradients res;
 
-            backward(partialGradByCoeffs, partialGradByTimes, res);
+            backward(coefficient_partials, duration_partials, res);
 
             return res;
         }
 
         /** @brief Propagate gradients from coefficients/times to waypoints and boundaries (reference overload).
          *
-         * @param partialGradByCoeffs Input partial gradient ∂L/∂C, size (N*kCoefficientCount) × DIM.
-         * @param partialGradByTimes  Input partial gradient ∂L/∂T, size N.
+         * @param coefficient_partials Input partial gradient ∂L/∂C, size (N*kCoefficientCount) × DIM.
+         * @param duration_partials  Input partial gradient ∂L/∂T, size N.
          * @param[out] grads Overwritten physical gradients; sizes adapt to the spline and matching storage is reused.
          * @pre Input partials are finite and match the constructed spline; no input scan is performed.
          * @note Reuses the cached factorization with the same numerical strategy as construction.
          * @pre The spline is valid.
          */
-        void backward(const CoefficientMatrix &partialGradByCoeffs, const Eigen::VectorXd &partialGradByTimes,
+        void backward(const CoefficientMatrix &coefficient_partials, const Eigen::VectorXd &duration_partials,
                       Gradients &grads)
         {
             assert(data_.trajectory_.isValid());
             // The pullback writes each subsequent waypoint before accumulating its next contribution.
             grads.waypoints.resize(data_.num_segments_ + 1, DIM);
             grads.waypoints.row(0).setZero();
-            grads.durations = partialGradByTimes;
+            grads.durations = duration_partials;
             grads.boundary = {};
-            kernel_.backward(data_, partialGradByCoeffs, grads);
+            kernel_.backward(data_, coefficient_partials, grads);
         }
 
     private:
         /** @brief Evaluate the degree-specific energy and gradient in one coefficient sweep.
          * @tparam Add Accumulate into existing outputs when true, overwrite otherwise.
-         * @param[in,out] grads Pre-sized physical gradients, initialized for accumulation.
+         * @tparam IncludeEnergy Compute the energy alongside the gradient when requested.
+         * @param[in,out] grads Resized on overwrite. Accumulation requires initialized matching storage.
          * @param weight Common multiplier for the cost and gradient.
-         * @return Weighted energy for the current, unchanged spline.
+         * @return Weighted energy if requested, otherwise zero.
          */
-        template <bool Add>
-        double evaluateEnergyAndGradient(Gradients &grads, double weight) const
+        template <bool Add, bool IncludeEnergy>
+        double evaluateEnergyGradient(Gradients &grads, double weight) const
         {
             const int segments = data_.num_segments_;
             const auto &coefficients = data_.trajectory_.coefficients();
+            if constexpr (!Add)
+            {
+                grads.waypoints.resize(segments + 1, DIM);
+                grads.durations.resize(segments);
+            }
             assert(grads.waypoints.rows() == segments + 1 && grads.durations.size() == segments);
 
             // Each waypoint receives the jump of the highest derivative, including the exterior zero traces.
@@ -5943,12 +5542,15 @@ namespace SplineTrajectory
                 detail::storeGradient<Add>(grads.waypoints.row(segment), scale * (current - previous));
                 previous = current;
                 detail::storeGradient<Add>(grads.durations(segment),
-                                           weight * Kernel::segmentDurationGradient(data_, segment));
-                total += Kernel::segmentEnergy(data_, segment);
+                                           weight * Equations::segmentDurationGradient(data_, segment));
+                if constexpr (IncludeEnergy)
+                {
+                    total += Equations::segmentEnergy(data_, segment);
+                }
             }
             detail::storeGradient<Add>(grads.waypoints.row(segments), -scale * previous);
-            kernel_.template computeEnergyBoundaryGradient<Add>(data_, grads.boundary.start, grads.boundary.end,
-                                                                weight);
+            Equations::template computeEnergyBoundaryGradient<Add>(data_, grads.boundary.start,
+                                                                   grads.boundary.end, weight);
             return weight * total;
         }
 

@@ -2235,6 +2235,22 @@ namespace SplineTrajectory
             double cost = 0.0;
             double duration_partial = 0.0;
             double explicit_time_partial = 0.0;
+
+            /** @brief Add the measure, derivative scaling and explicit sample time terms.
+             * @param node Unit-interval quadrature data.
+             * @param weight Physical quadrature weight in seconds.
+             * @param value Unweighted integrand.
+             * @param time_partial Explicit derivative with respect to trajectory time.
+             * @param scaling Sum of order times the state and partial dot product.
+             */
+            void addCost(const QuadratureNode &node, double weight, double value, double time_partial,
+                         double scaling = 0.0)
+            {
+                cost += value * weight;
+                duration_partial += (value - scaling) * node.measure_partial;
+                duration_partial += time_partial * node.alpha * weight;
+                explicit_time_partial += time_partial * weight;
+            }
         };
 
         /** @brief Physical time factors for derivatives of the unit-interval polynomial. */
@@ -2286,7 +2302,8 @@ namespace SplineTrajectory
             // At fixed normalized coefficients, the duration partial of derivative d is -d/T times its value.
             const auto addPartial = [&](int order, const Vector &partial, double factor)
             {
-                sum.coefficients.noalias() += node.basis.row(order).transpose() * (factor * partial.transpose());
+                sum.coefficients.noalias() +=
+                    node.basis.row(order).transpose() * (factor * partial.transpose());
             };
 
             addPartial(kPosition, partials.p, weight);
@@ -2314,6 +2331,20 @@ namespace SplineTrajectory
             return derivative_scaling;
         }
 
+        /** @brief Preserve callback diagnostics and supply a missing global node index.
+         * @param status Failed callback status.
+         * @param point Current integration node, including both copies of shared endpoints.
+         * @return Failure identifying the rejected node or the original user index.
+         */
+        static Status pointFailure(Status status, const IntegralPointInfo &point)
+        {
+            if (status.index < 0)
+            {
+                status.index = point.segment_index * (point.step_count + 1) + point.step_index;
+            }
+            return status;
+        }
+
         /** @brief Evaluate one point and pull its partials back to normalized coefficients and time.
          * @param[in,out] integral Returns unweighted cost and physical partials. Parallel calls must be reentrant.
          * @param point Quadrature location on the source time axis, in seconds.
@@ -2326,10 +2357,9 @@ namespace SplineTrajectory
          * @return Success or the original callback failure.
          */
         template <int Order, class Integral, class Values>
-        Status integratePoint(Integral &integral, const IntegralPointInfo &point,
-                              const Values &values, const SegmentCoefficients &coefficients,
-                              const SegmentPowers &powers, const DerivativeScales &scale, bool record,
-                              IntegralAccumulator &sum)
+        Status integratePoint(Integral &integral, const IntegralPointInfo &point, const Values &values,
+                              const SegmentCoefficients &coefficients, const SegmentPowers &powers,
+                              const DerivativeScales &scale, bool record, IntegralAccumulator &sum)
         {
             const auto &node = prepared_.nodes[point.step_index];
             IntegralState<DIM> state;
@@ -2357,18 +2387,14 @@ namespace SplineTrajectory
             const auto result = detail::toEvaluationResult(integral(point, state, partials));
             if (!result)
             {
-                return result.status;
+                return pointFailure(result.status, point);
             }
 
             const double weight = node.weight * point.step_size;
             const double derivative_scaling =
                 accumulateStatePartials<Order>(node, state, partials, scale, weight, sum);
 
-            // Duration also affects the integration measure and the absolute sample time.
-            sum.cost += result.cost * weight;
-            sum.duration_partial += (result.cost - derivative_scaling) * node.measure_partial;
-            sum.duration_partial += partials.trajectory_time * point.alpha * weight;
-            sum.explicit_time_partial += partials.trajectory_time * weight;
+            sum.addCost(node, weight, result.cost, partials.trajectory_time, derivative_scaling);
             if (record)
             {
                 recordSample(point, powers, state.p, state.v);
@@ -2382,7 +2408,7 @@ namespace SplineTrajectory
          * @return Values in the same row order as the prepared block.
          */
         static Eigen::Matrix<double, kBlockRows, DIM> evaluateBlock(const BasisBlock &basis,
-                                                                   const SegmentCoefficients &coefficients)
+                                                                    const SegmentCoefficients &coefficients)
         {
             using Values = Eigen::Matrix<double, kBlockRows, DIM>;
             Values values = Values::Zero();
@@ -2422,23 +2448,16 @@ namespace SplineTrajectory
                 IntegralState<DIM> state;
                 state.p = positions.row(lane).transpose();
                 IntegralGradient<DIM> partials;
-                auto result = detail::toEvaluationResult(integral(point, state, partials));
+                const auto result = detail::toEvaluationResult(integral(point, state, partials));
                 if (!result)
                 {
-                    if (result.status.index < 0)
-                    {
-                        result.status.index = segment * (steps + 1) + step;
-                    }
-                    return result.status;
+                    return pointFailure(result.status, point);
                 }
 
                 const auto &node = prepared_.nodes[step];
                 const double weight = node.weight * step_s;
                 weighted.row(lane) = weight * partials.p.transpose();
-                sum.cost += result.cost * weight;
-                sum.duration_partial += result.cost * node.measure_partial;
-                sum.duration_partial += partials.trajectory_time * point.alpha * weight;
-                sum.explicit_time_partial += partials.trajectory_time * weight;
+                sum.addCost(node, weight, result.cost, partials.trajectory_time);
             }
 
             // Switch the vectorization axis to powers for the transpose. Preserve node summation order.
@@ -2448,6 +2467,35 @@ namespace SplineTrajectory
                 sum.coefficients.noalias() += powers.transpose() * weighted.row(lane);
             }
             return Status::success();
+        }
+
+        /** @brief Convert unit-interval coefficient partials to physical coefficients and seconds.
+         * @param segment Segment whose output rows are overwritten.
+         * @param coefficients Normalized powers used in the forward pass.
+         * @param powers Duration powers used for coefficient normalization.
+         * @param inverse_s Reciprocal segment duration.
+         * @param sum Complete quadrature accumulation for this segment.
+         */
+        void publishIntegralPartials(int segment, const SegmentCoefficients &coefficients,
+                                     const SegmentPowers &powers, double inverse_s,
+                                     const IntegralAccumulator &sum)
+        {
+            // A normalized coefficient q_k = T^k c_k contributes k <q_k, dJ/dq_k> / T.
+            // The accumulated partial includes every point, so this contraction runs once per segment.
+            double coefficient_scaling = 0.0;
+            for (int power = 1; power < Spline::kCoefficientCount; ++power)
+            {
+                coefficient_scaling += power * sum.coefficients.row(power).dot(coefficients.row(power));
+            }
+
+            // Publish physical partials before sample and coefficient callbacks add their terms.
+            buffers_.grad_times(segment) = sum.duration_partial + coefficient_scaling * inverse_s;
+            buffers_.trajectory_time_grad_buffer(segment) = sum.explicit_time_partial;
+            const int base = segment * Spline::kCoefficientCount;
+            for (int power = 0; power < Spline::kCoefficientCount; ++power)
+            {
+                buffers_.grad_coeffs.row(base + power) = powers(power) * sum.coefficients.row(power);
+            }
         }
 
         /** @brief Integrate one segment and publish its partials only when all points succeed.
@@ -2496,12 +2544,8 @@ namespace SplineTrajectory
             const auto process = [&](const auto &values, bool retain)
             {
                 const auto point = integralPoint(segment, step, duration_s, step_s, start_s);
-                auto status = integratePoint<Order>(integral, point, values, coefficients, powers, scale,
-                                                    retain, sum);
-                if (!status && status.index < 0)
-                {
-                    status.index = segment * (steps + 1) + step;
-                }
+                const auto status =
+                    integratePoint<Order>(integral, point, values, coefficients, powers, scale, retain, sum);
                 ++step;
                 return status;
             };
@@ -2538,22 +2582,7 @@ namespace SplineTrajectory
                 }
             }
 
-            // A normalized coefficient q_k = T^k c_k contributes k <q_k, dJ/dq_k> / T.
-            // The accumulated partial includes every point, so this contraction runs once per segment.
-            double coefficient_scaling = 0.0;
-            for (int power = 1; power < Spline::kCoefficientCount; ++power)
-            {
-                coefficient_scaling += power * sum.coefficients.row(power).dot(coefficients.row(power));
-            }
-
-            // Publish physical partials before sample and coefficient callbacks add their terms.
-            buffers_.grad_times(segment) = sum.duration_partial + coefficient_scaling * inverse_s;
-            buffers_.trajectory_time_grad_buffer(segment) = sum.explicit_time_partial;
-            const int base = segment * Spline::kCoefficientCount;
-            for (int power = 0; power < Spline::kCoefficientCount; ++power)
-            {
-                buffers_.grad_coeffs.row(base + power) = powers(power) * sum.coefficients.row(power);
-            }
+            publishIntegralPartials(segment, coefficients, powers, inverse_s, sum);
             return {sum.cost, Status::success()};
         }
 
