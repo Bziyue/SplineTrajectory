@@ -63,6 +63,10 @@ This ESDF cost is an adaptation of the original method. Geometry preprocessing i
 - `minco`: original construction, energy partials, quadrature, adjoint and coordinate pullbacks.
 - `spline_direct`: replace interpolation and its adjoint while retaining native quadrature and maps.
 - `spline_optimizer`: compose the equivalent named objective and parameterization.
+  The point callback preserves the native flatness forward pass and direct state partials.
+  It skips the flatness pullback when thrust, attitude and angular-rate partials are all exactly zero.
+  This callback optimization contributes to end-to-end timings. Both native quadrature paths retain
+  their original pullbacks.
 
 | Output | Contents |
 | --- | --- |

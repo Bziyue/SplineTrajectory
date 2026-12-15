@@ -6,6 +6,7 @@
 #include "SplineOptimizer.hpp"
 #include <native.hpp>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <numeric>
 
@@ -146,92 +147,256 @@ struct DomainCost {
     }
 };
 
-/** @brief Native point penalties with structured state partials; quadrature remains the optimizer's responsibility.
- * @note Flatness scratch is exclusively owned by this serial objective. SUPER's original joint enable condition is retained. */
-struct IntegralCost {
-    static constexpr int kDerivativeOrder=3;
+/** @brief Unweighted point penalties for the serial structured optimizer.
+ * @note The objective owns its flatness scratch. The optimizer applies quadrature weights.
+ */
+struct IntegralCost
+{
+    static constexpr int kDerivativeOrder = 3;
+
+    /** @brief Bind the immutable problem and initialize the physical model.
+     * @param input Planner data that must outlive this objective.
+     * @param corridor Prepared geometry with the same lifetime.
+     */
+    IntegralCost(const ProblemData &input, const Geometry &corridor) : problem(input), geometry(corridor)
+    {
+        const auto &[mass, gravity, horizontal_drag, vertical_drag, parasitic_drag, smoothing] =
+            problem.physical;
+        flatmap.reset(mass, gravity, horizontal_drag, vertical_drag, parasitic_drag, smoothing);
+    }
+
+    /** @brief Evaluate one physical sample, keeping direct state gradients on inactive flatness constraints.
+     * @param info Source segment and sample location in seconds.
+     * @param state Physical position through jerk.
+     * @param[out] out Unweighted state partials, initially zero.
+     * @return Point cost or a numerical failure for a nonfinite flatness state.
+     */
+    SplineTrajectory::EvaluationResult operator()(const SplineTrajectory::IntegralPointInfo &info,
+                                                  const State &state, Partials &out)
+    {
+        // Native spatial and derivative penalties act directly on the polynomial state.
+        double cost = positionCost(info, state.p, out.p);
+        addBound(state.v, kSpeed, kSpeedWeight, out.v, cost);
+#if !PLANNER_GCOPTER
+        addWaypointCost(info, state.p, out.p, cost);
+        addBound(state.a, kAcceleration, kAccelerationWeight, out.a, cost);
+        addBound(state.j, kJerk, kJerkWeight, out.j, cost);
+
+        // SUPER enables both flatness penalties together.
+        if (penaltyWeight(kOmegaWeight) <= 0.0 || penaltyWeight(kThrustWeight) <= 0.0)
+        {
+            return {cost, SplineTrajectory::Status::success()};
+        }
+#endif
+
+        // Evaluate every enabled bound before deciding whether its pullback is needed.
+        double thrust;
+        Eigen::Vector4d quaternion;
+        Vector omega;
+        flatmap.forward(state.v, state.a, state.j, 0.0, 0.0, thrust, quaternion, omega);
+        if (!std::isfinite(thrust) || !quaternion.allFinite() || !omega.allFinite())
+        {
+            return {cost, {SplineTrajectory::ErrorCode::NumericalFailure, "Nonfinite flatness state"}};
+        }
+
+        Vector omega_partial = Vector::Zero();
+        Eigen::Vector4d quaternion_partial = Eigen::Vector4d::Zero();
+        addBound(omega, kOmega, kOmegaWeight, omega_partial, cost);
+#if PLANNER_GCOPTER
+        addTiltCost(quaternion, quaternion_partial, cost);
+#endif
+        const double thrust_partial = addThrustCost(thrust, cost);
+        if (thrust_partial == 0.0 && (quaternion_partial.array() == 0.0).all() &&
+            (omega_partial.array() == 0.0).all())
+        {
+            return {cost, SplineTrajectory::Status::success()};
+        }
+
+        // The native pullback writes the combined gradient. Its input must not alias the destination.
+        const Partials direct = out;
+        double yaw_partial = 0.0;
+        double yaw_rate_partial = 0.0;
+#if PLANNER_GCOPTER
+        flatmap.backward(direct.p, direct.v, thrust_partial, quaternion_partial, omega_partial,
+                         out.p, out.v, out.a, out.j, yaw_partial, yaw_rate_partial);
+#else
+        flatmap.backward(direct.p, direct.v, direct.a, direct.j, thrust_partial, quaternion_partial,
+                         omega_partial, out.p, out.v, out.a, out.j, yaw_partial, yaw_rate_partial);
+#endif
+        return {cost, SplineTrajectory::Status::success()};
+    }
+
+private:
     const ProblemData &problem;
     const Geometry &geometry;
     flatness::FlatnessMap flatmap;
-    IntegralCost(const ProblemData &p,const Geometry &g):problem(p),geometry(g) {
-        flatmap.reset(p.physical[0],p.physical[1],p.physical[2],p.physical[3],p.physical[4],p.physical[5]);
+
+    // The two upstream fixture formats assign different slots to the physical limits and weights.
+#if PLANNER_GCOPTER
+    enum BoundIndex
+    {
+        kSpeed, kOmega, kTilt, kThrustLower, kThrustUpper
+    };
+    enum WeightIndex
+    {
+        kCorridorWeight, kSpeedWeight, kOmegaWeight, kTiltWeight, kThrustWeight
+    };
+#else
+    enum BoundIndex
+    {
+        kSpeed, kAcceleration, kJerk, kOmega, kThrustLower, kThrustUpper
+    };
+    enum WeightIndex
+    {
+        kCorridorWeight, kSpeedWeight, kAccelerationWeight, kJerkWeight, kWaypointWeight,
+        kOmegaWeight, kThrustWeight
+    };
+#endif
+
+    /** @brief Read a physical limit in the native fixture layout.
+     * @param index Bound slot for this planner.
+     * @return Physical limit in the units of the corresponding state.
+     */
+    double bound(BoundIndex index) const
+    {
+#if PLANNER_GCOPTER
+        return problem.gcopter_bounds(index);
+#else
+        return problem.super_bounds(index);
+#endif
     }
-    SplineTrajectory::EvaluationResult operator()(const SplineTrajectory::IntegralPointInfo &info,const State &state,Partials &out) {
-        double cost=0;
-        Vector gp=Vector::Zero(),gv=Vector::Zero(),ga=Vector::Zero(),gj=Vector::Zero();
+
+    /** @brief Read a penalty weight in the native fixture layout.
+     * @param index Weight slot for this planner.
+     * @return Configured multiplier for the selected penalty.
+     */
+    double penaltyWeight(WeightIndex index) const
+    {
 #if PLANNER_GCOPTER
-        const auto &bounds=problem.gcopter_bounds; const auto &weights=problem.gcopter_weights;
+        return problem.gcopter_weights(index);
 #else
-        const auto &bounds=problem.super_bounds; const auto &weights=problem.super_weights;
+        return problem.super_weights(index);
 #endif
-        const auto &planes=geometry.planes[info.segment_index];
-        for(Eigen::Index k=0;k<planes.rows();++k) {
-            const Vector normal=planes.row(k).head<3>().transpose();
-            double value,derivative;
-            if(Native::smoothedL1(normal.dot(state.p)+planes(k,3),problem.smooth,value,derivative)) {
-                gp+=weights(0)*derivative*normal; cost+=weights(0)*value;
+    }
+
+    /** @brief Accumulate the corridor and distance-field terms for one position.
+     * @param info Source segment and sample location.
+     * @param position Physical position in the corridor frame.
+     * @param[in,out] partial Position partial.
+     * @return Combined spatial penalty.
+     */
+    double positionCost(const SplineTrajectory::IntegralPointInfo &info, const Vector &position,
+                        Vector &partial) const
+    {
+        const auto &planes = geometry.planes[info.segment_index];
+        constexpr int dimensions = Spline::kDimension;
+        const double weight = penaltyWeight(kCorridorWeight);
+        double cost = 0.0;
+        for (Eigen::Index row = 0; row < planes.rows(); ++row)
+        {
+            const Vector normal = planes.row(row).head<dimensions>().transpose();
+            const double residual = normal.dot(position) + planes(row, dimensions);
+            double penalty;
+            double derivative;
+            if (Native::smoothedL1(residual, problem.smooth, penalty, derivative))
+            {
+                partial += weight * derivative * normal;
+                cost += weight * penalty;
             }
         }
-        cost+=PositionPenalty{problem}(state.p,gp);
-        auto boundPenalty=[&](const Vector &value,double limit,double weight,Vector &gradient) {
-            double penalty,derivative;
-            if(weight>0 && Native::smoothedL1(value.squaredNorm()-limit*limit,problem.smooth,penalty,derivative)) {
-                gradient+=weight*derivative*2*value; cost+=weight*penalty;
-            }
-        };
-        boundPenalty(state.v,bounds(0),weights(1),gv);
-#if PLANNER_GCOPTER
-        constexpr int omega_index=1,thrust_index=3,omega_weight=2,thrust_weight=4;
-        const bool use_flatness=true;
-#else
-        if(weights(4)>0) {
-            const bool first=info.step_index==0 && info.segment_index!=0;
-            const bool last=info.step_index==info.step_count && info.segment_index!=problem.segments-1;
-            if(first || last) {
-                const int waypoint=last?info.segment_index+1:info.segment_index;
-                const Vector difference=state.p-problem.waypoints.row(waypoint).transpose();
-                double penalty,derivative;
-                if(Native::smoothedL1(difference.squaredNorm(),problem.smooth,penalty,derivative)) {
-                    gp+=weights(4)*derivative*2*difference; cost+=weights(4)*penalty;
-                }
-            }
+        return cost + PositionPenalty{problem}(position, partial);
+    }
+
+    /** @brief Penalize a squared norm above its physical limit.
+     * @param value Vector in the units of the selected bound.
+     * @param bound_index Index of the norm limit.
+     * @param weight_index Index of its penalty weight.
+     * @param[in,out] partial Gradient with respect to value.
+     * @param[in,out] cost Unweighted point cost.
+     */
+    void addBound(const Vector &value, BoundIndex bound_index, WeightIndex weight_index,
+                  Vector &partial, double &cost) const
+    {
+        const double limit = bound(bound_index);
+        const double weight = penaltyWeight(weight_index);
+        double penalty;
+        double derivative;
+        if (weight > 0.0 && Native::smoothedL1(value.squaredNorm() - limit * limit, problem.smooth,
+                                               penalty, derivative))
+        {
+            partial += weight * derivative * 2.0 * value;
+            cost += weight * penalty;
         }
-        boundPenalty(state.a,bounds(1),weights(2),ga);
-        boundPenalty(state.j,bounds(2),weights(3),gj);
-        constexpr int omega_index=3,thrust_index=4,omega_weight=5,thrust_weight=6;
-        const bool use_flatness=weights(5)>0 && weights(6)>0;
-#endif
-        if(use_flatness) {
-            double thrust; Eigen::Vector4d quaternion; Vector omega;
-            flatmap.forward(state.v,state.a,state.j,0.0,0.0,thrust,quaternion,omega);
-            Vector gradient_omega=Vector::Zero();
-            boundPenalty(omega,bounds(omega_index),weights(omega_weight),gradient_omega);
-            double gradient_thrust=0;
-            Eigen::Vector4d gradient_quaternion=Eigen::Vector4d::Zero();
-            const double mean=0.5*(bounds(thrust_index)+bounds(thrust_index+1));
-            const double radius=0.5*std::abs(bounds(thrust_index+1)-bounds(thrust_index));
-            double penalty,derivative;
+    }
+
 #if PLANNER_GCOPTER
-            const double cosine=1-2*(quaternion(1)*quaternion(1)+quaternion(2)*quaternion(2));
-            if(Native::smoothedL1(std::acos(cosine)-bounds(2),problem.smooth,penalty,derivative)) {
-                gradient_quaternion+=weights(3)*derivative/std::sqrt(1-cosine*cosine)*4*
-                                     Eigen::Vector4d(0,quaternion(1),quaternion(2),0);
-                cost+=weights(3)*penalty;
-            }
-#endif
-            if(Native::smoothedL1((thrust-mean)*(thrust-mean)-radius*radius,problem.smooth,penalty,derivative)) {
-                gradient_thrust+=weights(thrust_weight)*derivative*2*(thrust-mean); cost+=weights(thrust_weight)*penalty;
-            }
-            double yaw_gradient=0,yaw_rate_gradient=0;
-#if PLANNER_GCOPTER
-            flatmap.backward(gp,gv,gradient_thrust,gradient_quaternion,gradient_omega,
-                             out.p,out.v,out.a,out.j,yaw_gradient,yaw_rate_gradient);
+    /** @brief Apply GCOPTER's tilt-angle bound.
+     * @param quaternion Unit attitude with the scalar component first.
+     * @param[in,out] partial Quaternion partials.
+     * @param[in,out] cost Unweighted point cost.
+     */
+    void addTiltCost(const Eigen::Vector4d &quaternion, Eigen::Vector4d &partial, double &cost) const
+    {
+        constexpr int x = 1;
+        constexpr int y = 2;
+        const double cosine = 1.0 - 2.0 * (quaternion(x) * quaternion(x) + quaternion(y) * quaternion(y));
+        double penalty;
+        double derivative;
+        if (Native::smoothedL1(std::acos(cosine) - bound(kTilt), problem.smooth, penalty, derivative))
+        {
+            const double weight = penaltyWeight(kTiltWeight);
+            partial += weight * derivative / std::sqrt(1.0 - cosine * cosine) * 4.0 *
+                       Eigen::Vector4d(0.0, quaternion(x), quaternion(y), 0.0);
+            cost += weight * penalty;
+        }
+    }
 #else
-            flatmap.backward(gp,gv,ga,gj,gradient_thrust,gradient_quaternion,gradient_omega,
-                             out.p,out.v,out.a,out.j,yaw_gradient,yaw_rate_gradient);
+    /** @brief Apply SUPER's waypoint cost on both copies of each internal knot.
+     * @param info Sample location and endpoint flags.
+     * @param position Physical position in the waypoint frame.
+     * @param[in,out] partial Position partial.
+     * @param[in,out] cost Unweighted point cost.
+     */
+    void addWaypointCost(const SplineTrajectory::IntegralPointInfo &info, const Vector &position,
+                         Vector &partial, double &cost) const
+    {
+        const double weight = penaltyWeight(kWaypointWeight);
+        const int waypoint = info.waypointIndex();
+        if (weight <= 0.0 || waypoint <= 0 || waypoint >= problem.segments)
+        {
+            return;
+        }
+
+        const Vector difference = position - problem.waypoints.row(waypoint).transpose();
+        double penalty;
+        double derivative;
+        if (Native::smoothedL1(difference.squaredNorm(), problem.smooth, penalty, derivative))
+        {
+            partial += weight * derivative * 2.0 * difference;
+            cost += weight * penalty;
+        }
+    }
 #endif
-        } else { out.p=gp; out.v=gv; out.a=ga; out.j=gj; }
-        return {cost, SplineTrajectory::Status::success()};
+
+    /** @brief Apply the two-sided thrust penalty using the native centered interval.
+     * @param thrust Physical thrust produced by the forward map.
+     * @param[in,out] cost Unweighted point cost.
+     * @return Thrust partial, exactly zero inside the permitted interval.
+     */
+    double addThrustCost(double thrust, double &cost) const
+    {
+        const double mean = 0.5 * (bound(kThrustLower) + bound(kThrustUpper));
+        const double radius = 0.5 * std::abs(bound(kThrustUpper) - bound(kThrustLower));
+        const double offset = thrust - mean;
+        double penalty;
+        double derivative;
+        if (!Native::smoothedL1(offset * offset - radius * radius, problem.smooth, penalty, derivative))
+        {
+            return 0.0;
+        }
+        const double weight = penaltyWeight(kThrustWeight);
+        cost += weight * penalty;
+        return weight * derivative * 2.0 * offset;
     }
 };
 
