@@ -819,14 +819,13 @@ namespace SplineTrajectory
                 "Objective.decision must be a callable data member returning double or EvaluationResult");
         }
 
-        // Basis rows cover position through the derivative of snap.
+        // Basis rows cover position through snap.
         static constexpr int kPosition = static_cast<int>(Deriv::Pos);
         static constexpr int kVelocity = static_cast<int>(Deriv::Vel);
         static constexpr int kAcceleration = static_cast<int>(Deriv::Acc);
         static constexpr int kJerk = static_cast<int>(Deriv::Jerk);
         static constexpr int kSnap = static_cast<int>(Deriv::Snap);
-        static constexpr int kCrackle = static_cast<int>(Deriv::Crackle);
-        static constexpr int kBasisRows = kCrackle + 1;
+        static constexpr int kBasisRows = kSnap + 1;
         using IntegralBasis = Eigen::Matrix<double, kBasisRows, Spline::kCoefficientCount, Eigen::RowMajor>;
         using SegmentCoefficients = Eigen::Matrix<double, Spline::kCoefficientCount, DIM>;
         using SegmentPowers = Eigen::Matrix<double, Spline::kCoefficientCount, 1>;
@@ -1280,7 +1279,7 @@ namespace SplineTrajectory
                 BasisRow crackle;
                 Spline::computeBasisFunctions(node.alpha, position, velocity, acceleration, jerk, snap,
                                               crackle);
-                node.basis << position, velocity, acceleration, jerk, snap, crackle;
+                node.basis << position, velocity, acceleration, jerk, snap;
                 node.state_basis = node.basis.template topRows<kJerk + 1>();
             }
             buffers_.prepare(segment_count, auxiliary, static_cast<Eigen::Index>(sample_count));
@@ -2173,25 +2172,31 @@ namespace SplineTrajectory
                               const SegmentCoefficients &coefficients, const SegmentPowers &powers,
                               double inverse_s, bool record, IntegralAccumulator &sum)
         {
-            // Each coefficient contributes to four consecutive state rows in one product.
-            // Snap needs a separate row only for higher-order costs.
+            // Two or four packed rows keep the small product vectorized. Only materialize
+            // the physical derivatives used by the callback or a recorded sample.
             const auto &node = prepared_.nodes[point.step_index];
-            const Eigen::Matrix<double, kJerk + 1, DIM> values = node.state_basis * coefficients;
+            constexpr int rows = Order <= kVelocity ? kVelocity + 1 : kJerk + 1;
+            const Eigen::Matrix<double, rows, DIM> values =
+                node.state_basis.template topRows<rows>() * coefficients;
             const double inverse2 = inverse_s * inverse_s;
             const double inverse3 = inverse2 * inverse_s;
             const double inverse4 = inverse3 * inverse_s;
             IntegralState<DIM> state;
             state.p = values.row(kPosition).transpose();
-            state.v = inverse_s * values.row(kVelocity).transpose();
-            if constexpr (Order >= kVelocity)
+            if (Order >= kVelocity || record)
             {
-                state.a = inverse2 * values.row(kAcceleration).transpose();
+                // Recorded positions need velocity for the discrete sample time pullback.
+                state.v = inverse_s * values.row(kVelocity).transpose();
             }
             if constexpr (Order >= kAcceleration)
             {
-                state.j = inverse3 * values.row(kJerk).transpose();
+                state.a = inverse2 * values.row(kAcceleration).transpose();
             }
             if constexpr (Order >= kJerk)
+            {
+                state.j = inverse3 * values.row(kJerk).transpose();
+            }
+            if constexpr (Order >= kSnap)
             {
                 state.s = inverse4 * (node.basis.row(kSnap) * coefficients).transpose();
             }
