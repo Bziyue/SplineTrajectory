@@ -146,6 +146,56 @@ void checkCompleteGradient()
             "executor preserves objective and gradient");
 }
 
+/** @brief Mix explicit clock terms with isolated snap partials on the same integration grid. */
+struct SparseIntegral
+{
+    static constexpr int kDerivativeOrder = 4;
+
+    /** @brief Apply a snap penalty only at the last node, keeping a clock cost everywhere.
+     * @param point Sample location in physical seconds.
+     * @param state Physical derivatives at this node.
+     * @param[out] gradient Unweighted partials, initially zero.
+     * @return Unweighted scalar cost.
+     */
+    double operator()(const SplineTrajectory::IntegralPointInfo &point,
+                      const SplineTrajectory::IntegralState<3> &state,
+                      SplineTrajectory::IntegralGradient<3> &gradient) const
+    {
+        gradient.trajectory_time = point.trajectory_time;
+        double cost = 0.5 * point.trajectory_time * point.trajectory_time;
+        if (point.isSegmentEnd())
+        {
+            constexpr double snap_weight = 1e-5;
+            gradient.s = snap_weight * state.s;
+            cost += 0.5 * snap_weight * state.s.squaredNorm();
+        }
+        return cost;
+    }
+};
+
+/** @brief Verify that sparse state pullbacks preserve the integration measure, clock and sample records. */
+void checkSparseIntegral()
+{
+    using namespace SplineTrajectory;
+    using Spline = SepticSplineND<3>;
+    SplineOptimizer<Spline> optimizer;
+    OptimizerOptions options;
+    options.record_samples = true;
+    options.integration_steps = 9;
+    struct Objective
+    {
+        SparseIntegral integral;
+    } objective;
+
+    const auto input = problem<Spline>();
+    require(bool(optimizer.prepare(input, options, objective)), "Prepare sparse integral");
+    const auto variables = optimizer.initialGuess();
+    require(bool(checkGradients(optimizer, variables, objective, 1e-5, 2e-5)), "Sparse clock and snap gradient");
+    const auto expected = input.durations.size() * (options.integration_steps + 1);
+    require(optimizer.recordedSamples().size() == expected, "Retain inactive samples");
+    require(optimizer.recordedSamples().front().v.isApprox(input.boundary.start.v), "Record inactive velocity");
+}
+
 void checkEnergyOnly()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -405,6 +455,7 @@ int main()
         checkCompleteGradient<SplineTrajectory::QuinticSplineND<3>, 2>();
         checkCompleteGradient<SplineTrajectory::SepticSplineND<3>, 3>();
         checkCompleteGradient<SplineTrajectory::SepticSplineND<3>, 4>();
+        checkSparseIntegral();
         checkEnergyOnly();
         checkDurationWeight<SplineTrajectory::CubicSplineND<3>>();
         checkDurationWeight<SplineTrajectory::QuinticSplineND<3>>();

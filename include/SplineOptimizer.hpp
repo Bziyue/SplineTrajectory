@@ -2203,12 +2203,89 @@ namespace SplineTrajectory
             double explicit_time_partial = 0.0;
         };
 
+        /** @brief Physical time factors for derivatives of the unit-interval polynomial. */
+        struct DerivativeScales
+        {
+            double velocity;
+            double acceleration;
+            double jerk;
+            double snap;
+
+            /** @brief Compute reciprocal duration powers once per source segment.
+             * @param inverse_s Reciprocal of the positive segment duration in seconds.
+             */
+            explicit DerivativeScales(double inverse_s)
+                : velocity(inverse_s), acceleration(velocity * inverse_s), jerk(acceleration * inverse_s),
+                  snap(jerk * inverse_s)
+            {
+            }
+        };
+
+        /** @brief Accumulate state partials for one node, including derivative scaling with duration.
+         * @param node Unit-interval basis at the current sample.
+         * @param state Physical state with derivatives in seconds.
+         * @param partials Unweighted callback gradients through Order.
+         * @param scale Inverse duration powers for this segment.
+         * @param weight Quadrature weight in seconds.
+         * @param[in,out] sum Accumulates coefficient partials in normalized coordinates.
+         * @return Sum of order times derivative contracted with its partial, before measure scaling.
+         */
+        template <int Order>
+        static double accumulateStatePartials(const QuadratureNode &node, const IntegralState<DIM> &state,
+                                              const IntegralGradient<DIM> &partials,
+                                              const DerivativeScales &scale, double weight,
+                                              IntegralAccumulator &sum)
+        {
+            // Inactive constraints can still contribute cost and explicit time derivatives.
+            // Compare components directly so even partials too small to square are preserved.
+            if constexpr (Order >= kVelocity)
+            {
+                if ((partials.p.array() == 0.0).all() && (partials.v.array() == 0.0).all() &&
+                    (Order < kAcceleration || (partials.a.array() == 0.0).all()) &&
+                    (Order < kJerk || (partials.j.array() == 0.0).all()) &&
+                    (Order < kSnap || (partials.s.array() == 0.0).all()))
+                {
+                    return 0.0;
+                }
+            }
+
+            // At fixed normalized coefficients, the duration partial of derivative d is -d/T times its value.
+            const auto addPartial = [&](int order, const Vector &partial, double factor)
+            {
+                sum.coefficients.noalias() += node.basis.row(order).transpose() * (factor * partial.transpose());
+            };
+
+            addPartial(kPosition, partials.p, weight);
+            double derivative_scaling = 0.0;
+            if constexpr (Order >= kVelocity)
+            {
+                addPartial(kVelocity, partials.v, weight * scale.velocity);
+                derivative_scaling += kVelocity * partials.v.dot(state.v);
+            }
+            if constexpr (Order >= kAcceleration)
+            {
+                addPartial(kAcceleration, partials.a, weight * scale.acceleration);
+                derivative_scaling += kAcceleration * partials.a.dot(state.a);
+            }
+            if constexpr (Order >= kJerk)
+            {
+                addPartial(kJerk, partials.j, weight * scale.jerk);
+                derivative_scaling += kJerk * partials.j.dot(state.j);
+            }
+            if constexpr (Order >= kSnap)
+            {
+                addPartial(kSnap, partials.s, weight * scale.snap);
+                derivative_scaling += kSnap * partials.s.dot(state.s);
+            }
+            return derivative_scaling;
+        }
+
         /** @brief Evaluate one point and pull its partials back to normalized coefficients and time.
          * @param[in,out] integral Returns unweighted cost and physical partials. Parallel calls must be reentrant.
          * @param point Quadrature location on the source time axis, in seconds.
          * @param coefficients Ascending powers on the unit interval.
          * @param powers Duration powers for recording the physical position basis.
-         * @param inverse_s Reciprocal segment duration in inverse seconds.
+         * @param scale Inverse duration powers for this segment.
          * @param record Whether to retain this point in the segment's exclusive sample range.
          * @param[in,out] sum Cost and partials for this segment.
          * @return Success or the original callback failure.
@@ -2216,7 +2293,7 @@ namespace SplineTrajectory
         template <int Order, class Integral>
         Status integratePoint(Integral &integral, const IntegralPointInfo &point,
                               const SegmentCoefficients &coefficients, const SegmentPowers &powers,
-                              double inverse_s, bool record, IntegralAccumulator &sum)
+                              const DerivativeScales &scale, bool record, IntegralAccumulator &sum)
         {
             // Two or four packed rows keep the small product vectorized. Only materialize
             // the physical derivatives used by the callback or a recorded sample.
@@ -2224,27 +2301,24 @@ namespace SplineTrajectory
             constexpr int rows = Order <= kVelocity ? kVelocity + 1 : kJerk + 1;
             const Eigen::Matrix<double, rows, DIM> values =
                 node.state_basis.template topRows<rows>() * coefficients;
-            const double inverse2 = inverse_s * inverse_s;
-            const double inverse3 = inverse2 * inverse_s;
-            const double inverse4 = inverse3 * inverse_s;
             IntegralState<DIM> state;
             state.p = values.row(kPosition).transpose();
             if (Order >= kVelocity || record)
             {
                 // Recorded positions need velocity for the discrete sample time pullback.
-                state.v = inverse_s * values.row(kVelocity).transpose();
+                state.v = scale.velocity * values.row(kVelocity).transpose();
             }
             if constexpr (Order >= kAcceleration)
             {
-                state.a = inverse2 * values.row(kAcceleration).transpose();
+                state.a = scale.acceleration * values.row(kAcceleration).transpose();
             }
             if constexpr (Order >= kJerk)
             {
-                state.j = inverse3 * values.row(kJerk).transpose();
+                state.j = scale.jerk * values.row(kJerk).transpose();
             }
             if constexpr (Order >= kSnap)
             {
-                state.s = inverse4 * (node.basis.row(kSnap) * coefficients).transpose();
+                state.s = scale.snap * (node.basis.row(kSnap) * coefficients).transpose();
             }
 
             // The callback supplies unweighted partials in physical time.
@@ -2255,36 +2329,9 @@ namespace SplineTrajectory
                 return result.status;
             }
 
-            // With normalized coefficients fixed, derivative d carries a factor T^(-d).
-            // Its duration partial is -d/T times its value, before applying quadrature weights.
             const double weight = node.weight * point.step_size;
-            const auto addPartial = [&](int order, const Vector &partial, double scale)
-            {
-                sum.coefficients.noalias() += node.basis.row(order).transpose() * (scale * partial.transpose());
-            };
-
-            addPartial(kPosition, partials.p, weight);
-            double derivative_scaling = 0.0;
-            if constexpr (Order >= kVelocity)
-            {
-                addPartial(kVelocity, partials.v, weight * inverse_s);
-                derivative_scaling += kVelocity * partials.v.dot(state.v);
-            }
-            if constexpr (Order >= kAcceleration)
-            {
-                addPartial(kAcceleration, partials.a, weight * inverse2);
-                derivative_scaling += kAcceleration * partials.a.dot(state.a);
-            }
-            if constexpr (Order >= kJerk)
-            {
-                addPartial(kJerk, partials.j, weight * inverse3);
-                derivative_scaling += kJerk * partials.j.dot(state.j);
-            }
-            if constexpr (Order >= kSnap)
-            {
-                addPartial(kSnap, partials.s, weight * inverse4);
-                derivative_scaling += kSnap * partials.s.dot(state.s);
-            }
+            const double derivative_scaling =
+                accumulateStatePartials<Order>(node, state, partials, scale, weight, sum);
 
             // Duration also affects the integration measure and the absolute sample time.
             sum.cost += result.cost * weight;
@@ -2380,6 +2427,7 @@ namespace SplineTrajectory
             const double inverse_s = 1.0 / duration_s;
             const double step_s = duration_s * (1.0 / steps);
             const double start_s = state_.spline.breakpoints()[segment];
+            const DerivativeScales scale(inverse_s);
             IntegralAccumulator sum;
 
             int step = 0;
@@ -2405,7 +2453,7 @@ namespace SplineTrajectory
             {
                 const auto point = integralPoint(segment, step, duration_s, step_s, start_s);
                 auto status =
-                    integratePoint<Order>(integral, point, coefficients, powers, inverse_s, record, sum);
+                    integratePoint<Order>(integral, point, coefficients, powers, scale, record, sum);
                 if (!status)
                 {
                     if (status.index < 0)
