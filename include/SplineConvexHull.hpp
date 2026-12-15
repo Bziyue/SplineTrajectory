@@ -1505,15 +1505,16 @@ namespace SplineTrajectory
         {
             const ControlPartials partials{position_gradients, velocity_gradients, acceleration_gradients};
             checkShapes(partials, coefficient_gradients, duration_gradients);
-            const int leaves = acceleration_hull_.piecesPerSegment();
+            const IntegrationMesh mesh(acceleration_hull_);
+            const int leaves = mesh.leaves;
             const auto select_all = [](int)
             {
                 return true;
             };
             for (int segment = 0; segment < acceleration_hull_.numSourceSegments(); ++segment)
             {
-                backwardSegment(segment, (segment + 1) * leaves, partials, select_all, coefficient_gradients,
-                                duration_gradients);
+                backwardSegment(mesh, segment, (segment + 1) * leaves, partials, select_all,
+                                coefficient_gradients, duration_gradients);
             }
             acceleration_hull_.backwardAdd(acceleration_partials_, coefficient_gradients, duration_gradients);
         }
@@ -1551,7 +1552,8 @@ namespace SplineTrajectory
             }
 
             // Integration restarts at each source knot. A selected leaf only depends on its own prefix.
-            const int leaves = acceleration_hull_.piecesPerSegment();
+            const IntegrationMesh mesh(acceleration_hull_);
+            const int leaves = mesh.leaves;
             auto next = active_pieces.rbegin();
             const auto consume = [&](int piece)
             {
@@ -1566,7 +1568,8 @@ namespace SplineTrajectory
             {
                 const int last = *next;
                 const int segment = last / leaves;
-                backwardSegment(segment, last + 1, partials, consume, coefficient_gradients, duration_gradients);
+                backwardSegment(mesh, segment, last + 1, partials, consume, coefficient_gradients,
+                                duration_gradients);
 
                 // Ignore the untouched suffix of the scratch buffer, including values from older calls.
                 const int first = segment * leaves;
@@ -1583,6 +1586,24 @@ namespace SplineTrajectory
         }
 
     private:
+        /** @brief Duration derivatives of both integration steps at the prepared topology. */
+        struct IntegrationMesh
+        {
+            int degree;
+            int leaves;
+            double position_scale;
+            double velocity_scale;
+
+            /** @brief Derive both scale factors once for all source segments.
+             * @param acceleration Prepared acceleration controls on the common mesh.
+             */
+            explicit IntegrationMesh(const Hull &acceleration)
+                : degree(acceleration.sourceDegree()), leaves(acceleration.piecesPerSegment()),
+                  position_scale(1.0 / leaves / degree), velocity_scale(1.0 / leaves / (degree - 1))
+            {
+            }
+        };
+
         /** @brief Borrowed, piece-major partials with different row counts per derivative. */
         struct ControlPartials
         {
@@ -1610,6 +1631,7 @@ namespace SplineTrajectory
         }
 
         /** @brief Reverse the integration chain up to the last selected leaf of one source segment.
+         * @param mesh Fixed integration topology and duration factors.
          * @param segment Source index, with independent initial position and velocity.
          * @param end Exclusive global leaf index for the prefix to propagate.
          * @param partials Input control gradients. Unselected rows may be uninitialized.
@@ -1618,14 +1640,13 @@ namespace SplineTrajectory
          * @param[in,out] duration_gradients Accumulated source duration partials at fixed coefficients.
          */
         template <class Selection>
-        EIGEN_ALWAYS_INLINE void backwardSegment(int segment, int end, const ControlPartials &partials,
-                                                  Selection is_active,
+        EIGEN_ALWAYS_INLINE void backwardSegment(const IntegrationMesh &mesh, int segment, int end,
+                                                  const ControlPartials &partials, Selection is_active,
                                                   Eigen::Ref<CoefficientMatrix> coefficient_gradients,
                                                   Eigen::Ref<Eigen::VectorXd> duration_gradients)
         {
-            const int degree = acceleration_hull_.sourceDegree();
-            const int leaves = acceleration_hull_.piecesPerSegment();
-            const int first = segment * leaves;
+            const int degree = mesh.degree;
+            const int first = segment * mesh.leaves;
             const double width = acceleration_hull_.pieceInfo(first).duration;
             const double position_step = width / degree;
             const double velocity_step = width / (degree - 1);
@@ -1678,8 +1699,8 @@ namespace SplineTrajectory
             // Position and velocity at the source knot are independent physical coefficients.
             coefficient_gradients.row(segment * (degree + 1)) += position_partial;
             coefficient_gradients.row(segment * (degree + 1) + 1) += velocity_partial;
-            duration_gradients(segment) += (1.0 / leaves / degree) * position_step_partial +
-                                           (1.0 / leaves / (degree - 1)) * velocity_step_partial;
+            duration_gradients(segment) += mesh.position_scale * position_step_partial +
+                                           mesh.velocity_scale * velocity_step_partial;
         }
 
         Hull acceleration_hull_;
