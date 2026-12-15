@@ -653,6 +653,58 @@ void checkCertifiedLeaves()
     }
 }
 
+/** @brief Compare fused geometric costs and both source partials with a dense reference on changing grids. */
+void checkFusedConstraint()
+{
+    SplineTrajectory::BezierConstraintWorkspace<3> workspace;
+    for (int count : {4, 8, 11})
+    {
+        Matrix coefficients = Matrix::Random(3 * count, 3);
+        coefficients.topRows(count).setZero();
+        const auto initial = makePolynomial({1.0, 1.1, 0.9}, coefficients, count);
+        const auto changed = makePolynomial({0.3, 0.9, 1.2}, coefficients, count);
+        for (int order : {0, 1, 2})
+        {
+            for (int depth : {0, 3})
+            {
+                require(bool(workspace.prepare(initial, {order, depth})), "Prepare fused workspace");
+                for (const auto *source : {&initial, &changed})
+                {
+                    // Compare a convex squared hinge including additive, nonzero initial gradients.
+                    auto dense = SplineTrajectory::toBezier(*source, order, depth);
+                    constexpr double bound = 0.1;
+                    const auto inside = [](int, const Matrix &controls)
+                    {
+                        return controls.col(0).maxCoeff() < bound - 1e-10;
+                    };
+                    const auto penalty = [bound](int, const auto &controls, auto &partials)
+                    {
+                        partials.col(0) = (controls.col(0).array() - bound).max(0.0);
+                        return 0.5 * partials.col(0).squaredNorm();
+                    };
+                    Matrix partials = Matrix::Zero(dense.controls().rows(), 3);
+                    const double expected_cost = penalty(0, dense.controls(), partials);
+                    Hull::BackwardResult expected{Matrix::Ones(coefficients.rows(), 3), Eigen::VectorXd::Ones(3)};
+                    dense.backwardAdd(partials, expected);
+                    for (bool prune : {false, true})
+                    {
+                        Hull::BackwardResult actual{Matrix::Ones(coefficients.rows(), 3), Eigen::VectorXd::Ones(3)};
+                        allocation_test::begin();
+                        Eigen::internal::set_is_malloc_allowed(false);
+                        const double cost = prune ? workspace.evaluateAdd(*source, inside, penalty, actual)
+                                                  : workspace.evaluateAdd(*source, nullptr, penalty, actual);
+                        Eigen::internal::set_is_malloc_allowed(true);
+                        require(allocation_test::end() == 0, "Fused constraint allocated memory");
+                        require(relativeError(cost, expected_cost) < 1e-12, "Fused leaf penalty");
+                        require(actual.coefficients.isApprox(expected.coefficients, 1e-12), "Fused coefficients");
+                        require(actual.durations.isApprox(expected.durations, 1e-12), "Fused durations");
+                    }
+                }
+            }
+        }
+    }
+}
+
 void checkFixedTopologyEigenAllocationFree()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -750,6 +802,7 @@ int main()
         checkUpdateWithOptions();
         checkActivePieces();
         checkActiveKinematics();
+        checkFusedConstraint();
         checkCertifiedLeaves();
         checkJointKinematics();
         checkNumericalRange();

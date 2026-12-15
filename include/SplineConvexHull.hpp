@@ -835,8 +835,8 @@ namespace SplineTrajectory
                         }
                         const auto rows = control_gradients.middleRows(first * count, (end - first) * count);
                         const int offset = (first - segment * leaves) * count;
-                        backwardRange<decltype(width)::value>(segment, offset, rows, coefficient_gradients,
-                                                              duration_gradients);
+                        backwardRange<decltype(width)::value>(*kernel_, segment, offset, rows,
+                                                              coefficient_gradients, duration_gradients);
                     }
                 });
         }
@@ -914,19 +914,21 @@ namespace SplineTrajectory
 
         /** @brief Apply the transpose to a contiguous range of one segment's leaves.
          * @tparam Count Controls per leaf, or Eigen::Dynamic for large polynomials.
-         * @param segment Source polynomial index.
+         * @param kernel Transform at the requested leaf depth, with the same source and derivative order.
+         * @param segment Source polynomial slot in the workspace and output views.
          * @param first_row Offset in the stacked transform for this segment.
          * @param partials Borrowed rows of control partials.
          * @param[in,out] coefficient_gradients Physical coefficient partials in ascending powers.
          * @param[in,out] duration_gradients Physical duration partials at fixed coefficients.
          */
         template <int Count, class Partials>
-        void backwardRange(int segment, int first_row, const Partials &partials,
+        void backwardRange(const detail::ConvexHullKernel &kernel, int segment, int first_row,
+                           const Partials &partials,
                            Eigen::Ref<CoefficientMatrix> coefficient_gradients,
                            Eigen::Ref<Eigen::VectorXd> duration_gradients) const
         {
             const int count = Count == Eigen::Dynamic ? controlsPerPiece() : Count;
-            const int base = segment * kernel_->source_num_coeffs + kernel_->derivative_order;
+            const int base = segment * kernel.source_num_coeffs + kernel.derivative_order;
             const double duration_s = source_durations_(segment);
             double time_partial = 0.0;
             const auto add_power = [&](int power, const auto &partial)
@@ -942,7 +944,7 @@ namespace SplineTrajectory
 
             if constexpr (Count == Eigen::Dynamic)
             {
-                const auto &transform = kernel_->stacked_power_to_control;
+                const auto &transform = kernel.stacked_power_to_control;
                 for (int power = 0; power < count; ++power)
                 {
                     RowVector partial = RowVector::Zero();
@@ -956,7 +958,7 @@ namespace SplineTrajectory
             }
             else
             {
-                const auto &adjoint = kernel_->control_adjoint;
+                const auto &adjoint = kernel.control_adjoint;
                 Eigen::Matrix<double, Count, DIM> normalized = Eigen::Matrix<double, Count, DIM>::Zero();
                 for (Eigen::Index row = 0; row < partials.rows(); ++row)
                 {
@@ -990,8 +992,8 @@ namespace SplineTrajectory
                     for (int segment = 0; segment < num_source_segments_; ++segment)
                     {
                         const auto partials = control_gradients.middleRows(segment * rows, rows);
-                        backwardRange<decltype(width)::value>(segment, 0, partials, coefficient_gradients,
-                                                              duration_gradients);
+                        backwardRange<decltype(width)::value>(*kernel_, segment, 0, partials,
+                                                              coefficient_gradients, duration_gradients);
                     }
                 });
         }
@@ -1199,6 +1201,7 @@ namespace SplineTrajectory
             segment_.prepare(1, count, {options.derivative_order, 0});
             levels_.resize(options.subdivision_depth + 1);
             levels_.front() = segment_.kernel_;
+            partials_.resize(segment_.controlsPerPiece(), DIM);
             for (int depth = 1; depth <= options.subdivision_depth; ++depth)
             {
                 levels_[depth] =
@@ -1212,6 +1215,7 @@ namespace SplineTrajectory
          * @param polynomial Valid polynomial matching the prepared topology, borrowed for this call.
          * @param certifies_zero Predicate (source segment, controls) for internal nodes only. True must
          *        guarantee zero cost and zero partials for every descendant, including roundoff margins.
+         *        Pass nullptr to visit every leaf directly, without constructing any parent controls.
          * @param visit Callback (global leaf index, controls) for each remaining fixed-depth leaf.
          * @pre Successful preparation. Control references expire on callback return.
          * @note A common convex zero-penalty set containing all parent controls also contains every child
@@ -1230,12 +1234,72 @@ namespace SplineTrajectory
             {
                 const double duration_s = times[segment + 1] - times[segment];
                 segment_.normalizeSegment(0, segment, duration_s, polynomial.coefficients());
-                visitBranch(segment, 0, 0, certifies_zero, visit);
+                if constexpr (std::is_same_v<std::decay_t<Certificate>, std::nullptr_t>)
+                {
+                    const auto &kernel = *levels_.back();
+                    for (int index = 0; index < kernel.leaves_per_segment; ++index)
+                    {
+                        visit(segment * kernel.leaves_per_segment + index, nodeControls(kernel, index));
+                    }
+                }
+                else
+                {
+                    visitBranch(segment, 0, 0, certifies_zero, visit);
+                }
             }
+        }
+
+        /** @brief Fuse control conversion, a geometric penalty and its additive adjoint.
+         * @param polynomial Valid polynomial matching the prepared topology.
+         * @param certifies_zero Internal-node predicate as in visitLeaves(), or nullptr for every leaf.
+         * @param penalty Callback (global leaf index, controls, zeroed partials) returning the scalar
+         *        leaf cost. Write finite derivatives with respect to the controls only.
+         * @param[in,out] output Matching coefficient and independent duration gradients. The common
+         *        start time is unchanged. Output storage must not alias the input polynomial.
+         * @return Sum of leaf costs in mesh order. Requires successful preparation and exclusive use.
+         * @note Control and gradient references expire on callback return. No callback may reenter
+         *       the workspace. A throwing callback can leave earlier leaf contributions in the output.
+         */
+        template <int MaxCoefficients, class Certificate, class Penalty, class GradientView>
+        double evaluateAdd(const PPolyND<DIM, MaxCoefficients> &polynomial, Certificate &&certifies_zero,
+                           Penalty &&penalty, GradientView &output)
+        {
+            assert(!levels_.empty());
+            const auto &leaf = *levels_.back();
+            assert(output.coefficients.rows() == segments_ * leaf.source_num_coeffs);
+            assert(output.durations.size() == segments_);
+            double cost = 0.0;
+
+            // Only the current leaf's partials are live. Retain constant costs with zero gradient.
+            const auto evaluate = [&](int piece, const CoefficientMatrix &controls)
+            {
+                partials_.setZero();
+                cost += penalty(piece, controls, partials_);
+                if ((partials_.array() == 0.0).all())
+                {
+                    return;
+                }
+
+                // The scratch slot is segment zero. Shift its outputs to the original source segment.
+                const int source = piece / leaf.leaves_per_segment;
+                const int offset = (piece % leaf.leaves_per_segment) * (leaf.degree + 1);
+                const int count = leaf.source_num_coeffs;
+                auto coefficients = output.coefficients.middleRows(source * count, count);
+                auto duration = output.durations.segment(source, 1);
+                segment_.dispatchControlCount(
+                    [&](auto width)
+                    {
+                        segment_.template backwardRange<decltype(width)::value>(
+                            leaf, 0, offset, partials_, coefficients, duration);
+                    });
+            };
+            visitLeaves(polynomial, certifies_zero, evaluate);
+            return cost;
         }
 
     private:
         Hull segment_;
+        CoefficientMatrix partials_;
         int segments_ = 0;
         std::vector<std::shared_ptr<const detail::ConvexHullKernel>> levels_;
 
@@ -1512,7 +1576,8 @@ namespace SplineTrajectory
                     [&](auto count)
                     {
                         acceleration_hull_.template backwardRange<decltype(count)::value>(
-                            segment, 0, prefix, coefficient_gradients, duration_gradients);
+                            *acceleration_hull_.kernel_, segment, 0, prefix, coefficient_gradients,
+                            duration_gradients);
                     });
             }
         }

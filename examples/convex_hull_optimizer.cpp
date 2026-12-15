@@ -1,5 +1,5 @@
 #include <stdexcept>
-#include <vector>
+#include <array>
 #include "SplineConvexHull.hpp"
 #include "support/Penalties.hpp"
 
@@ -9,60 +9,109 @@ namespace example = spline_examples;
 struct HullCost
 {
     using Matrix = example::Spline::CoefficientMatrix;
-    std::array<SplineTrajectory::ConvexHullWorkspace<2>, 3> hulls;
-    std::array<Matrix, 3> control_gradients;
-    std::vector<int> active_pieces;
+    static constexpr int kDepth = 1;
+    static constexpr int kLeaves = 1 << kDepth;
+    static constexpr double kSpeedLimit = 2.5;
+    static constexpr double kAccelerationLimit = 4.0;
+    static constexpr double kMargin = 1e-10;
+    std::array<SplineTrajectory::BezierConstraintWorkspace<2>, 3> constraints;
     std::array<example::Box, 3> boxes = example::corridor();
 
+    /** @brief Prepare the shared mesh for each physical derivative before minimization.
+     * @param polynomial Initial curve defining the fixed topology.
+     * @throws std::runtime_error if a constraint workspace rejects the topology.
+     */
     void prepare(const example::Spline::Polynomial &polynomial)
     {
-        for (int derivative = 0; derivative < 3; ++derivative)
+        for (int order = 0; order < static_cast<int>(constraints.size()); ++order)
         {
-            auto &hull = hulls[derivative];
-            hull.prepare(polynomial, {derivative, 1});
-            active_pieces.reserve(hull.numPieces());
-            control_gradients[derivative].resize(hull.numPieces() * hull.controlsPerPiece(), 2);
+            const auto status = constraints[order].prepare(polynomial, {order, kDepth});
+            if (!status)
+            {
+                throw std::runtime_error(status.message);
+            }
         }
     }
 
+    /** @brief Certify a convex zero-penalty region with room for rounding near a boundary.
+     * @param order Physical derivative order, from position to acceleration.
+     * @param segment Source corridor index.
+     * @param controls Parent controls in physical coordinates.
+     * @return True only when all children inherit feasibility.
+     */
+    bool inside(int order, int segment, const Matrix &controls) const
+    {
+        if (order == 0)
+        {
+            const auto &box = boxes[segment];
+            const example::Vector lower = controls.colwise().minCoeff().transpose();
+            const example::Vector upper = controls.colwise().maxCoeff().transpose();
+            return (lower.array() > box.lower.array() + kMargin).all() &&
+                   (upper.array() < box.upper.array() - kMargin).all();
+        }
+
+        const double radius = (order == 1 ? kSpeedLimit : kAccelerationLimit) - kMargin;
+        return controls.rowwise().squaredNorm().maxCoeff() < radius * radius;
+    }
+
+    /** @brief Evaluate the original fixed-depth penalties on one unresolved leaf.
+     * @param order Physical derivative order.
+     * @param piece Global leaf index.
+     * @param controls Current physical controls.
+     * @param[out] partials Zeroed gradient rows for this leaf.
+     * @return Sum of control penalties.
+     */
+    double leafPenalty(int order, int piece, const Matrix &controls, Matrix &partials) const
+    {
+        constexpr double corridor_weight = 5000.0;
+        constexpr double dynamics_weight = 100.0;
+        const double limit = order == 1 ? kSpeedLimit : kAccelerationLimit;
+        double cost = 0.0;
+        for (Eigen::Index row = 0; row < controls.rows(); ++row)
+        {
+            const example::Vector value = controls.row(row).transpose();
+            example::Vector partial = example::Vector::Zero();
+            if (order == 0)
+            {
+                cost += boxes[piece / kLeaves].penalty(value, corridor_weight, partial);
+            }
+            else
+            {
+                cost += example::normPenalty(value, limit, dynamics_weight, partial);
+            }
+            partials.row(row) = partial.transpose();
+        }
+        return cost;
+    }
+
+    /** @brief Accumulate geometric constraints into the optimizer's common spline adjoint.
+     * @param state Candidate with the prepared mesh.
+     * @param[in,out] gradient Additive coefficient and independent duration partials.
+     * @return Combined corridor, speed and acceleration penalty.
+     */
     double operator()(const SplineTrajectory::ParameterView<example::Spline> &state,
                       SplineTrajectory::CoefficientGradientView<example::Spline> &gradient)
     {
         double cost = 0.0;
-        for (int derivative = 0; derivative < 3; ++derivative)
+        for (int order = 0; order < static_cast<int>(constraints.size()); ++order)
         {
-            auto &hull = hulls[derivative];
-            auto &partials = control_gradients[derivative];
-            hull.update(state.polynomial);
-            active_pieces.clear();
-            for (int piece = 0; piece < hull.numPieces(); ++piece)
+            const auto feasible = [&](int segment, const Matrix &controls)
             {
-                const auto p = hull.piece(piece);
-                const auto controls = p.controls();
-                auto piece_partials = partials.middleRows(controls.startRow(), controls.rows());
-                const auto &box = boxes[p.info().source_segment];
-                bool active = false;
-                for (Eigen::Index local = 0; local < controls.rows(); ++local)
-                {
-                    const example::Vector value = controls.row(local).transpose();
-                    example::Vector partial = example::Vector::Zero();
-                    cost += derivative == 0 ? box.penalty(value, 5000.0, partial)
-                        : example::normPenalty(value, derivative == 1 ? 2.5 : 4.0, 100.0, partial);
-                    active = active || !partial.isZero(0.0);
-                    piece_partials.row(local) = partial.transpose();
-                }
-                if (active)
-                {
-                    active_pieces.push_back(piece);
-                }
-            }
-            // Include explicit duration partials from conversion, in addition to coefficient partials.
-            hull.backwardActiveAdd(partials, active_pieces, gradient);
+                return inside(order, segment, controls);
+            };
+            const auto penalty = [&](int piece, const Matrix &controls, Matrix &partials)
+            {
+                return leafPenalty(order, piece, controls, partials);
+            };
+            cost += constraints[order].evaluateAdd(state.polynomial, feasible, penalty, gradient);
         }
         return cost;
     }
 };
-struct Objective { HullCost coefficient; };
+struct Objective
+{
+    HullCost coefficient;
+};
 
 int main(int argc, char **argv) try
 {
@@ -71,16 +120,19 @@ int main(int argc, char **argv) try
     example::Optimizer optimizer;
     Objective objective;
     const auto prepared = optimizer.prepare(problem, example::options(), objective);
-    if (!prepared) throw std::runtime_error(prepared.message);
+    if (!prepared)
+    {
+        throw std::runtime_error(prepared.message);
+    }
     objective.coefficient.prepare(optimizer.polynomial());
 
     example::minimize(optimizer, objective, example::checkRequested(argc, argv));
-    // Inspect controls of the accepted polynomial, rather than the last line-search trial.
+
+    // Inspect all controls of the accepted polynomial, including pruned branches.
     double corridor_violation = 0.0;
     for (int derivative = 0; derivative < 3; ++derivative)
     {
-        auto &hull = objective.coefficient.hulls[derivative];
-        hull.update(optimizer.polynomial());
+        const auto hull = SplineTrajectory::toBezier(optimizer.polynomial(), derivative, HullCost::kDepth);
         if (derivative != 0)
         {
             std::cout << "control bound on " << (derivative == 1 ? "speed: " : "acceleration: ")

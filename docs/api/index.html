@@ -1889,7 +1889,7 @@ int main() {
     std::cout &lt;&lt; hull.numPieces() &lt;&lt; &#x27;\n&#x27; &lt;&lt; gradients.durations.transpose() &lt;&lt; &#x27;\n&#x27;;
 }
 </code></pre></details>
-<p><span data-lang="en" lang="en">Prepare user-owned hull workspaces and control-gradient matrices before solving, then call strict update(poly) inside the callback. update(poly, options) is a convenience overload that prepares on a mismatch and may allocate then; matching repetitions reuse storage. See <a href="https://github.com/Bziyue/SplineTrajectory/blob/main/examples/convex_hull_optimizer.cpp">the example</a>.</span><span data-lang="zh" lang="zh-CN">求解前显式准备用户持有的凸包和控制点梯度矩阵，回调内调用固定拓扑 update(poly)。便捷重载 update(poly, options) 仅在不匹配时准备，届时可能分配；匹配时复用。见<a href="https://github.com/Bziyue/SplineTrajectory/blob/main/examples/convex_hull_optimizer.cpp">示例</a>。</span></p></article>
+<p><span data-lang="en" lang="en">Prepare the hull workspace before solving. Use <code>update(poly)</code> to retain every control or use <a href="#BezierConstraintWorkspace">streaming penalties</a> as in <a href="https://github.com/Bziyue/SplineTrajectory/blob/main/examples/convex_hull_optimizer.cpp">the example</a>.</span><span data-lang="zh" lang="zh-CN">求解前准备凸包工作区。需要保留全部控制点时调用 <code>update(poly)</code>，也可参考<a href="https://github.com/Bziyue/SplineTrajectory/blob/main/examples/convex_hull_optimizer.cpp">示例</a>使用<a href="#BezierConstraintWorkspace">逐片计算</a>。</span></p></article>
 <article class="subsection">
 <h3 id="hull-access"><span data-lang="en" lang="en">Controls and child-piece metadata</span><span data-lang="zh" lang="zh-CN">控制点与子段元数据</span><a class="anchor" href="#hull-access" aria-label="Permalink / 固定链接">#</a></h3>
 <p><span data-lang="en" lang="en">Depth d creates <span class="math" data-tex="H=N\cdot 2^d"><span class="sr-only">H = N · 2^d</span><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4.8444em" height="0.9991em" viewBox="-65.469711 -72.496917 48.263092 9.953346" style="vertical-align: -0.0502em" aria-hidden="true" focusable="false" fill="currentColor">
@@ -2250,8 +2250,21 @@ const CoefficientMatrix&amp; velocities() const &amp;;
 const CoefficientMatrix&amp; accelerations() const &amp;;
 void backwardAdd(const CoefficientMatrix&amp; dP, const CoefficientMatrix&amp; dV,
                  const CoefficientMatrix&amp; dA, Eigen::Ref&lt;CoefficientMatrix&gt; gdC,
-                 Eigen::Ref&lt;Eigen::VectorXd&gt; gdT);</code></pre>
+                 Eigen::Ref&lt;Eigen::VectorXd&gt; gdT);
+void backwardActiveAdd(const CoefficientMatrix&amp; dP, const CoefficientMatrix&amp; dV,
+                       const CoefficientMatrix&amp; dA, const std::vector&lt;int&gt;&amp; active_pieces,
+                       Eigen::Ref&lt;CoefficientMatrix&gt; gdC, Eigen::Ref&lt;Eigen::VectorXd&gt; gdT);</code></pre>
 <p class="api-description"><span data-lang="en" lang="en">Use <code>accelerationHull().pieceInfo(i)</code> for shared timing. Borrowed controls remain valid until the next update or preparation.</span><span data-lang="zh" lang="zh-CN">通过 <code>accelerationHull().pieceInfo(i)</code> 读取共享时间信息。借用的控制点在下一次更新或准备前有效。</span></p>
+<p class="api-description"><span data-lang="en" lang="en">Supply the strictly increasing union of active leaf indices across all three arrays. Only selected input rows are read. Gradients still propagate through earlier shared endpoints.</span><span data-lang="zh" lang="zh-CN">传入三组激活分片索引的并集，按严格递增顺序排列。仅选中行会被读取，梯度仍沿之前的共享端点传递。</span></p>
+</section>
+
+<section class="api-entry" id="BezierConstraintWorkspace" data-search-entry>
+<h4 data-entry-title><code>BezierConstraintWorkspace&lt;DIM&gt;</code><a class="anchor" href="#BezierConstraintWorkspace" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">Check the status of <code>prepare(poly, options)</code> before visiting the fixed mesh. Each callback borrows a single control block until it returns. The workspace reuses its buffers during traversal.</span><span data-lang="zh" lang="zh-CN">检查 <code>prepare(poly, options)</code> 返回的状态后再遍历固定网格。工作区复用缓冲区，单个分片的控制点视图仅在回调期间有效。</span></p>
+<pre class="signature"><code>workspace.visitLeaves(poly, certifies_zero, visit);
+double cost = workspace.evaluateAdd(poly, certifies_zero, penalty, gradient);</code></pre>
+<p class="api-description"><span data-lang="en" lang="en"><code>certifies_zero(segment, controls)</code> may skip a branch only when every descendant has zero penalty and partials. A shared convex feasible set with a rounding margin can supply this guarantee. Pass <code>nullptr</code> for a direct visit to every leaf.</span><span data-lang="zh" lang="zh-CN">仅当所有后代分片的代价和偏导都为零时，<code>certifies_zero(segment, controls)</code> 才能跳过分支。所有子片共用凸可行域时，可检查父控制点并留出舍入余量。传入 <code>nullptr</code> 可直接遍历全部叶片。</span></p>
+<p class="api-description"><span data-lang="en" lang="en"><code>visit(piece, controls)</code> receives the original global leaf index. <code>penalty(piece, controls, partials)</code> writes into zeroed control partials and returns the geometric cost. The adjoint adds to <code>gradient.coefficients</code> and <code>gradient.durations</code> at fixed physical-time coefficients.</span><span data-lang="zh" lang="zh-CN"><code>visit(piece, controls)</code> 接收原网格的全局叶片编号。<code>penalty(piece, controls, partials)</code> 向已清零的控制点偏导矩阵写入梯度并返回几何代价。反传累加到 <code>gradient.coefficients</code> 和 <code>gradient.durations</code>，后者固定物理时间系数求导。</span></p>
 </section>
 
 <section class="api-entry" id="hull-piece-times-view" data-search-entry>

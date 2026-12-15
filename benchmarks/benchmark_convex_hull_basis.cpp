@@ -335,6 +335,44 @@ namespace
                                             });
                     benchmark_sink += cost;
                 });
+
+        // Compare identical coefficient and duration work, including inactive partial detection.
+        Matrix partials = Matrix::Zero(dense.controls().rows(), 3);
+        Hull::BackwardResult gradients{Matrix::Zero(polynomial.coefficients().rows(), 3),
+                                       Eigen::VectorXd::Zero(polynomial.numSegments())};
+        const auto hinge = [bound](int, const auto &controls, auto &output)
+        {
+            output.col(0) = (controls.col(0).array() - bound).max(0.0);
+            return 0.5 * output.col(0).squaredNorm();
+        };
+        std::vector<int> active;
+        active.reserve(dense.numPieces());
+        measure("dense_active_adjoint",
+                [&]()
+                {
+                    active.clear();
+                    dense.update(polynomial);
+                    double cost = 0.0;
+                    for (int piece = 0; piece < dense.numPieces(); ++piece)
+                    {
+                        const auto controls = dense.pieceControls(piece);
+                        auto rows = partials.middleRows(controls.startRow(), controls.rows());
+                        const double local = hinge(piece, controls, rows);
+                        cost += local;
+                        if (local > 0.0)
+                        {
+                            active.push_back(piece);
+                        }
+                    }
+                    dense.backwardActiveAdd(partials, active, gradients);
+                    benchmark_sink += cost + gradients.durations.sum();
+                });
+        measure("certified_fused_adjoint",
+                [&]()
+                {
+                    const double cost = constraints.evaluateAdd(polynomial, inside, hinge, gradients);
+                    benchmark_sink += cost + gradients.durations.sum();
+                });
     }
 
     void writeCsv(const std::string &path, const std::vector<Measurement> &measurements)
