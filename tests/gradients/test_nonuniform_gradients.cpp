@@ -1,0 +1,131 @@
+#define EIGEN_RUNTIME_NO_MALLOC
+
+#include "AllocationCounter.hpp"
+#include "SplineTrajectory.hpp"
+#include "TestSupport.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+namespace
+{
+    using spline_test::require;
+
+    // Reference problem: three segments of lengths (1, h, 1), waypoints (0, 1, 2, 3),
+    // zero clamped derivatives. The loss is the highest power coefficient on the middle piece.
+    struct Reference
+    {
+        double middle_duration_s;
+        double coefficient;
+        double first_waypoint;
+        double second_waypoint;
+        double outer_duration;
+        double middle_duration;
+    };
+
+    /** @brief Check a scalar against an independent reference without hiding errors in smaller components.
+     * @param actual Value from the public spline API.
+     * @param expected Reference rounded once to double.
+     * @param message Explanation of a failed comparison.
+     */
+    void checkScalar(double actual, double expected, const char *message)
+    {
+        constexpr double kTolerance = 1e-9;
+        require(std::abs(actual - expected) <= kTolerance * std::max(1.0, std::abs(expected)), message);
+    }
+
+    /** @brief Exercise changing durations, cached solves and the transpose of the interpolation map.
+     * @tparam Degree Polynomial degree of the independent kernel under test.
+     * @param cases Scalar references for several meshes of the same topology.
+     */
+    template <int Degree, std::size_t Count>
+    void checkMiddleCoefficient(const std::array<Reference, Count> &cases)
+    {
+        using Spline = SplineTrajectory::SplineND<1, Degree>;
+        constexpr int kSegments = 3;
+        constexpr int kRightmostPower = Spline::kCoefficientCount + Degree;
+        Eigen::VectorXd waypoints(4);
+        waypoints << 0.0, 1.0, 2.0, 3.0;
+        std::vector<double> durations(kSegments, 1.0);
+        Eigen::VectorXd partials = Eigen::VectorXd::Zero(kSegments * Spline::kCoefficientCount);
+        partials(kRightmostPower) = 1.0;
+        const Eigen::VectorXd times = Eigen::VectorXd::Zero(kSegments);
+        Spline spline;
+        typename Spline::Gradients gradient;
+        gradient.setZero(kSegments);
+        require(spline.update(durations, waypoints, 0.0).ok(), "Prepare the uniform mesh");
+
+        // Visit the meshes in both directions. A switch back from the pivoted solve must rebuild
+        // stale block factors, even when the first duration has not changed.
+        for (std::size_t step = 0; step < 2 * Count; ++step)
+        {
+            const auto &reference = cases[step < Count ? step : 2 * Count - 1 - step];
+            durations[1] = reference.middle_duration_s;
+            allocation_test::begin();
+            Eigen::internal::set_is_malloc_allowed(false);
+            const auto status = spline.update(durations, waypoints, 0.0);
+            if (status)
+            {
+                spline.backward(partials, times, gradient);
+            }
+            Eigen::internal::set_is_malloc_allowed(true);
+            const auto allocations = allocation_test::end();
+            require(status.ok(), "Nonuniform spline construction failed");
+            require(allocations == 0, "Changing the duration spread allocated memory");
+
+            const auto &coefficients = spline.polynomial().coefficients();
+            checkScalar(coefficients(kRightmostPower), reference.coefficient, "Middle coefficient");
+            checkScalar(gradient.waypoints(0), reference.first_waypoint, "First waypoint gradient");
+            checkScalar(gradient.waypoints(1), reference.second_waypoint, "Second waypoint gradient");
+            checkScalar(gradient.waypoints(2), -reference.second_waypoint, "Third waypoint gradient");
+            checkScalar(gradient.waypoints(3), -reference.first_waypoint, "Last waypoint gradient");
+            checkScalar(gradient.durations(0), reference.outer_duration, "First duration gradient");
+            checkScalar(gradient.durations(1), reference.middle_duration, "Middle duration gradient");
+            checkScalar(gradient.durations(2), reference.outer_duration, "Last duration gradient");
+        }
+    }
+
+    /** @brief Check all three spline families against exact rational interpolation results. */
+    void checkNonuniformGradients()
+    {
+        // Obtained independently by solving the polynomial constraints over the rationals.
+        // Center the waypoints at zero with outer increments a and middle increment b.
+        // Match the left piece and the odd middle piece through derivative Degree - 1.
+        // For middle coefficient C(a,b,h), the first two waypoint partials are -Ca/2
+        // and Ca/2 - Cb. The duration partials are (-Degree*C - h*Ch)/2 and Ch.
+        checkMiddleCoefficient<3>(
+            std::array{Reference{1.0, 0.4, -0.6, 1.4, -0.72, 0.24},
+                       Reference{1.0 / 1024, -1395145.0357839947, -1023.3337670787248, 1398215.037085231,
+                                 696095.3308276564, 2860282312.3933916}});
+
+        checkMiddleCoefficient<5>(
+            std::array{Reference{1.0, -0.6666666666666666, 0.5555555555555556, -1.0, 1.2418300653594772,
+                                 0.8496732026143791},
+                       Reference{1.0 / 32, 2782.9983556229463, 87.67902957632963, -3046.035444351935,
+                                 -3947.8319597982113, -192618.49147258585},
+                       Reference{1.0 / 1024, 3338287.2784963227, 3063.022890861384, -3347476.3471689066,
+                                 -4998876.535644928, -6854331720.900359},
+                       Reference{1.0 / 131072, 54973379426.599045, 393207.0001792872, -54974559047.59959,
+                                 -82458968182.49715, -1.441123018578342e+16}});
+
+        checkMiddleCoefficient<7>(
+            std::array{Reference{1.0, 0.5511393746687865, -0.38456103161985516, 0.6025437201907791,
+                                 -1.3332120112256651, -1.191551600230175},
+                       Reference{1.0 / 8, -120.25983805689292, -24.896591814871133, 194.94961350150632,
+                                 243.82066335260131, 2833.4203175443827},
+                       Reference{1.0 / 64, -16814.52237868975, -300.2376842595552, 17715.23543146842,
+                                 41130.00440168211, 2268265.462237699},
+                       Reference{1.0 / 1024, -4761412.612793971, -5099.430723128265, 4776710.9049633555,
+                                 11887545.156807695, 9784113127.365025}});
+    }
+} // namespace
+
+/** @brief Run nonuniform-duration regression checks.
+ * @return Zero on success, nonzero on the first failed comparison.
+ */
+int main()
+{
+    return spline_test::run("test_nonuniform_gradients", checkNonuniformGradients);
+}

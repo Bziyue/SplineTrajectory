@@ -9,7 +9,7 @@ cmake --build build --parallel
 | Directory / CTest label | Coverage |
 | --- | --- |
 | `trajectory/` / `trajectory` | Polynomials, sampling and object lifetimes |
-| `gradients/` / `gradients` | Energy, waypoint, duration and boundary derivatives |
+| `gradients/` / `gradients` | Energy, waypoint, duration and boundary derivatives, including nonuniform meshes and solver transitions |
 | `optimizer/` / `optimizer` | Objective composition, maps, workspace and numerical failures |
 | `convex_hull/` / `convex_hull` | Bezier values, subdivision and adjoints |
 | `compile/` / `compile` | Public headers, callback signatures, English/Chinese README programs and API-page programs |

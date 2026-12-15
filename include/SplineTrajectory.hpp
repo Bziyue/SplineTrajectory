@@ -2604,6 +2604,7 @@ namespace SplineTrajectory
         KnotSolve selectKnotSolve(double shortest_s, double longest_s)
         {
             constexpr double kEpsilon = std::numeric_limits<double>::epsilon();
+            const double roundoff_limit = std::sqrt(kEpsilon);
             const double ratio = longest_s / shortest_s;
 
             // Velocity blocks of the knot system scale as h^(2-degree).
@@ -2615,13 +2616,15 @@ namespace SplineTrajectory
 
             // The highest derivative jump contains one more inverse power of h.
             const double gradient_roundoff = std::abs(GradientScale) * block_roundoff * ratio;
-            if (gradient_roundoff < std::sqrt(kEpsilon))
+            if (gradient_roundoff < roundoff_limit)
             {
                 return KnotSolve::Direct;
             }
 
-            // Once the velocity blocks span the full mantissa, avoid the normal equations.
-            return block_roundoff >= 1.0 ? KnotSolve::Scaled : KnotSolve::Refined;
+            // Refining the knot solve cannot restore bits lost when the Hermite pullback
+            // subtracts large endpoint contributions. Switch both solves to interpolation
+            // equations once the block estimate consumes half the double significand.
+            return block_roundoff >= roundoff_limit ? KnotSolve::Scaled : KnotSolve::Refined;
         }
 
         /** @brief Physical input and polynomial storage owned once by the public spline.
@@ -2640,7 +2643,7 @@ namespace SplineTrajectory
             Polynomial trajectory_;
         };
 
-        /** @brief Pivoted interpolation equations for extreme duration spreads.
+        /** @brief Pivoted interpolation equations for large duration spreads.
          * @tparam Degree Quintic or septic kernel degree.
          * @note The normal equations magnify inverse duration powers. Here the unknowns
          *       are the nonconstant coefficients in u = t / H, where H is the longest
@@ -5312,9 +5315,9 @@ namespace SplineTrajectory
      *       Construction checks shape and knot progression. Callers validate physical inputs and
      *       guarantee a representable working range. Coefficients, energy and gradients are not
      *       rescanned for overflow. The usual block solves reuse factors up to the first changed duration.
-     *       Quintic and septic kernels refine both solves for disparate durations. Extreme spreads
+     *       Quintic and septic kernels refine both solves for disparate durations. Larger spreads
      *       use pivoted normalized interpolation and reuse factors for identical durations.
-     *       The band is reserved with the other workspaces and populated only for extreme spreads.
+     *       The band is reserved with the other workspaces and populated only for the pivoted solve.
      *       Refinement reduces cancellation but cannot recover information lost to input rounding.
      */
     template <int DIM, int DEGREE>
