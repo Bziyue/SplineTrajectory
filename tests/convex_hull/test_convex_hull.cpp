@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -478,6 +479,40 @@ void checkNumericalRange()
             "High-degree Bernstein ratios must stay finite");
 }
 
+/** @brief Reject unsafe shifts, sizes and derivative multipliers before allocating any kernel. */
+void checkResourceLimits()
+{
+    using SplineTrajectory::ErrorCode;
+    constexpr int maximum = std::numeric_limits<int>::max();
+    require(Hull::validateTopology(0, 4).code == ErrorCode::InvalidInput, "Reject empty sources");
+    require(Hull::validateTopology(2, 4, {-1, 0}).code == ErrorCode::OutOfRange, "Reject negative order");
+    require(Hull::validateTopology(2, 4, {4, 0}).code == ErrorCode::OutOfRange, "Reject excessive order");
+    require(Hull::validateTopology(1, 4, {0, -1}).code == ErrorCode::OutOfRange, "Reject negative depth");
+    require(Hull::validateTopology(1, 4, {0, 17}).code == ErrorCode::OutOfRange, "Reject excessive depth");
+    require(bool(Hull::validateTopology(1, 8, {1, 16})), "Allow the supported depth limit");
+    require(Hull::validateTopology(maximum, 8, {7, 0}).code == ErrorCode::ResourceLimit, "Source index limit");
+    require(Hull::validateTopology(8192, 8, {0, 16}).code == ErrorCode::ResourceLimit, "Leaf index limit");
+    require(Hull::validateTopology(1, maximum).code == ErrorCode::ResourceLimit, "Matrix byte limit");
+    require(Hull::validateTopology(1, 172, {171, 0}).code == ErrorCode::NumericalFailure,
+            "Reject an unrepresentable derivative multiplier");
+    require(Hull::powerToControlMatrix(maximum).size() == 0, "Degree must fit before adding one");
+
+    const auto source = PPoly::zero({0.0, 1.0}, 4);
+    auto hull = SplineTrajectory::toBezier(source);
+    hull.update(source, {1, maximum});
+    require(!hull.isPrepared() && !hull.isValid() && hull.controls().size() == 0, "Clear invalid topology");
+    hull.update(source, {1, 1});
+    require(hull.isValid(), "Restore an accepted topology");
+    hull.prepare(8192, 8, {0, 16});
+    require(!hull.isPrepared() && hull.numPieces() == 0, "Reject excessive leaf count before allocation");
+    require(!SplineTrajectory::toBezier(source, 4, 0).isPrepared(), "Factory rejects excessive derivative");
+    SplineTrajectory::BezierKinematicsWorkspace<3> joint;
+    joint.prepare(source);
+    require(joint.isPrepared(), "Prepare a cubic joint workspace");
+    joint.prepare(PPoly::zero({0.0, 1.0}, 2));
+    require(!joint.isPrepared(), "Joint controls require degree two or higher");
+}
+
 /** @brief Compare active leaves against dense adjoints with zeros on skipped rows. */
 void checkActivePieces()
 {
@@ -610,6 +645,7 @@ int main()
         checkActivePieces();
         checkJointKinematics();
         checkNumericalRange();
+        checkResourceLimits();
         checkFixedTopologyEigenAllocationFree();
         checkBezierDimensions<1>();
         checkBezierDimensions<2>();

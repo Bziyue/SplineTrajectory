@@ -37,6 +37,19 @@ position and depth zero. Orders accept `Deriv` or integers via `DerivativeOrder`
 between zero and the source degree; depth is in [0,16]. Each additional depth doubles the
 number of pieces and their storage. Use a separate workspace for each concurrent evaluation.
 
+Use `ConvexHullWorkspace<D>::validateTopology(segments, coefficient_count, options)` to get a
+`Status` before allocation. Preparation rejects invalid counts, orders, depths, unrepresentable
+matrix sizes and overflowing derivative multipliers. A rejection clears the workspace, including
+previous controls. Check `isPrepared()` before a fixed-topology update. The joint workspace also
+rejects source degrees below two.
+
+Validation checks arithmetic limits only. Allocation can still fail if memory is insufficient.
+For c controls per leaf and L leaves per segment, the shared forward transform uses L × c²
+doubles. For c ≤ 8 a cached transpose uses the same amount again. Workspaces share these
+matrices while their topology is live. Control storage uses segments × L × c × D doubles
+per workspace, in addition to piece metadata and coefficient buffers. Choose a depth that
+fits the application budget. Physical coefficients and time powers must remain representable.
+
 ## Piece views and gradients
 
 Depth d makes 2^d pieces per source segment. Controls have one spatial point per row, ordered by

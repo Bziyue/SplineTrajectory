@@ -37,6 +37,7 @@
 #include <cassert>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -73,6 +74,21 @@ namespace SplineTrajectory
 
         struct HullKernelFactory
         {
+            static constexpr int kMaxSubdivisionDepth = 16;
+
+            /** @brief Check the element count and byte size before multiplying dimensions.
+             * @param rows Positive matrix height.
+             * @param columns Positive matrix width.
+             * @return True when Eigen and the allocator can represent the requested shape.
+             */
+            template <class Scalar>
+            static bool fitsMatrix(int rows, int columns) noexcept
+            {
+                constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(Scalar);
+                return rows <= std::numeric_limits<Eigen::Index>::max() / columns &&
+                       static_cast<std::size_t>(rows) <= max_elements / static_cast<std::size_t>(columns);
+            }
+
             /** @brief Compute the multiplier from repeated monomial differentiation.
              * @param n Nonnegative power.
              * @param count Number of derivatives, between zero and n.
@@ -176,7 +192,6 @@ namespace SplineTrajectory
                                                                        int derivative_order,
                                                                        int subdivision_depth)
             {
-                [[maybe_unused]] constexpr int kMaxSubdivisionDepth = 16;
                 assert(subdivision_depth >= 0 && subdivision_depth <= kMaxSubdivisionDepth);
                 assert(derivative_order >= 0 && derivative_order < source_num_coeffs);
                 const int degree = source_num_coeffs - derivative_order - 1;
@@ -249,6 +264,18 @@ namespace SplineTrajectory
                 // Build outside the lock. On a race, keep the first published kernel that is still alive.
                 auto candidate = buildKernel(source_num_coeffs, derivative_order, subdivision_depth);
                 std::lock_guard<std::mutex> lock(cache_mutex);
+                // Prune weak entries on misses only. No cache lookup is needed on fixed-topology updates.
+                for (auto it = cache.begin(); it != cache.end();)
+                {
+                    if (it->second.expired())
+                    {
+                        it = cache.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
                 auto &entry = cache[key];
                 if (auto published = entry.lock())
                 {
@@ -274,8 +301,8 @@ namespace SplineTrajectory
      * does not retain or sample the source trajectory.
      * Callers guarantee valid input polynomials, supported options, finite partials and matching
      * pre-sized input/output shapes, within a representable numerical working range.
-     * These preconditions are not checked; controls and gradients are not scanned for overflow.
-     * Preparation and factories trust topology and allocate directly. A prepared workspace is invalid until updated.
+     * Preparation checks topology and representable storage sizes. No control or gradient scans occur.
+     * A rejected topology leaves an empty workspace. A prepared workspace is invalid until updated.
      * Update requires a prepared workspace; adjoints require updated controls. These state
      * preconditions are asserted in debug builds; methods return values or void directly.
      * Fixed-topology update/adjoint does not allocate; allocation exceptions during preparation
@@ -360,7 +387,7 @@ namespace SplineTrajectory
          * @param polynomial Valid source in physical time; values are copied, not borrowed.
          * @param options Physical derivative order and subdivision depth.
          * @return Independent mutable workspace with a shared immutable conversion kernel.
-         * @pre Supported options and topology within available memory and index capacity.
+         * @note An unsupported topology returns an empty workspace.
          * @note Allocates and synchronizes the kernel cache; allocation failures propagate normally.
          */
         template <int MaxCoefficients>
@@ -368,9 +395,60 @@ namespace SplineTrajectory
                                              HullOptions options = {})
         {
             ConvexHullWorkspace result;
-            result.prepare(polynomial, options);
-            result.update(polynomial.breakpoints(), polynomial.coefficients());
+            result.update(polynomial, options);
             return result;
+        }
+
+        /** @brief Check topology and storage arithmetic without allocating or consulting the kernel cache.
+         * @param num_source_segments Number of polynomial segments.
+         * @param source_num_coeffs Number of coefficients per source segment.
+         * @param options Physical derivative order and binary subdivision depth.
+         * @return Success for representable sizes and derivative factors. Available RAM is caller-dependent.
+         */
+        static Status validateTopology(int num_source_segments, int source_num_coeffs,
+                                       HullOptions options = {}) noexcept
+        {
+            using Factory = detail::HullKernelFactory;
+            const int order = options.derivative_order.value();
+            const int depth = options.subdivision_depth;
+            if (num_source_segments <= 0 || source_num_coeffs <= 0)
+            {
+                return {ErrorCode::InvalidInput, "Hull segment and coefficient counts must be positive"};
+            }
+            if (order < 0 || order >= source_num_coeffs || depth < 0 || depth > Factory::kMaxSubdivisionDepth)
+            {
+                return {ErrorCode::OutOfRange, "Unsupported hull derivative order or subdivision depth"};
+            }
+
+            const int leaves = 1 << depth;
+            const int count = source_num_coeffs - order;
+            constexpr int max_rows = std::numeric_limits<int>::max();
+            if (num_source_segments > max_rows / source_num_coeffs ||
+                num_source_segments > max_rows / leaves / count)
+            {
+                return {ErrorCode::ResourceLimit, "Hull row indices exceed the supported range"};
+            }
+            const int pieces = num_source_segments * leaves;
+            if (!Factory::fitsMatrix<double>(pieces * count, DIM) ||
+                !Factory::fitsMatrix<double>(num_source_segments * source_num_coeffs, DIM) ||
+                !Factory::fitsMatrix<double>(leaves * count, count) ||
+                !Factory::fitsMatrix<long double>(count, count) ||
+                static_cast<std::size_t>(pieces) > std::vector<PieceInfo>().max_size())
+            {
+                return {ErrorCode::ResourceLimit, "Hull storage size cannot be represented"};
+            }
+
+            // The highest differentiated power has the largest falling factorial.
+            double limit = std::numeric_limits<double>::max();
+            for (int i = 0; i < order; ++i)
+            {
+                limit /= source_num_coeffs - 1 - i;
+                if (limit < 1.0)
+                {
+                    return {ErrorCode::NumericalFailure, "Hull derivative multiplier exceeds double range"};
+                }
+            }
+            return Status::success();
         }
 
         /** @brief Allocate a fixed topology and acquire its immutable conversion kernel.
@@ -378,14 +456,17 @@ namespace SplineTrajectory
          * @param source_num_coeffs Positive source coefficient count per segment.
          * @param options Physical derivative order and binary subdivision depth.
          * @note Topology sizes must fit supported indices and available memory.
-         * @pre Positive counts, 0 <= derivative_order < source_num_coeffs,
-         *      subdivision depth in [0, 16]; resulting row counts fit int indices.
+         * @note A topology rejected by validateTopology() clears the workspace without allocating.
          * @note Successful preparation leaves isPrepared() true and isValid() false.
          */
         void prepare(int num_source_segments, int source_num_coeffs, HullOptions options = {})
         {
+            if (!validateTopology(num_source_segments, source_num_coeffs, options))
+            {
+                *this = {};
+                return;
+            }
             // Acquire before resizing so that an exception cannot publish partially prepared storage.
-            assert(num_source_segments > 0);
             initialized_ = false;
             auto kernel = detail::HullKernelFactory::acquireKernel(
                 source_num_coeffs, options.derivative_order.value(), options.subdivision_depth);
@@ -435,7 +516,7 @@ namespace SplineTrajectory
         /** @brief Update with explicit options, preparing storage only when topology or options change.
          * @param polynomial Valid source polynomial, borrowed for this call.
          * @param options Physical derivative order and subdivision depth.
-         * @pre Valid polynomial and supported options, as required by prepare().
+         * @note Rejected topology leaves an empty workspace, as in prepare().
          * @note Preparation may allocate and synchronize the kernel cache; matching updates do neither.
          */
         template <int MaxCoefficients>
@@ -444,6 +525,10 @@ namespace SplineTrajectory
             if (!matches(polynomial, options))
             {
                 prepare(polynomial, options);
+                if (!isPrepared())
+                {
+                    return;
+                }
             }
             update(polynomial);
         }
@@ -798,10 +883,15 @@ namespace SplineTrajectory
 
         /** @brief Matrix B such that control = B * normalized_ascending_power.
          * @param degree Nonnegative polynomial degree.
-         * @return Owned conversion matrix; degree and allocation size are caller preconditions.
+         * @return Owned conversion matrix, or an empty matrix for an unrepresentable shape.
          */
         static Eigen::MatrixXd powerToControlMatrix(int degree)
         {
+            if (degree < 0 || degree == std::numeric_limits<int>::max() ||
+                !detail::HullKernelFactory::fitsMatrix<double>(degree + 1, degree + 1))
+            {
+                return {};
+            }
             return detail::HullKernelFactory::powerToControlMatrix(degree);
         }
 
@@ -1070,12 +1160,28 @@ namespace SplineTrajectory
         template <int MaxCoefficients>
         void prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, int subdivision_depth = 0)
         {
+            // Position has the largest row count. Check it before allocating the smaller acceleration hull.
+            if (polynomial.coefficientCount() < 3 ||
+                !Hull::validateTopology(polynomial.numSegments(), polynomial.coefficientCount(),
+                                        {Deriv::Pos, subdivision_depth}))
+            {
+                *this = {};
+                return;
+            }
             acceleration_hull_.prepare(polynomial, {Deriv::Acc, subdivision_depth});
             const Eigen::Index pieces = acceleration_hull_.numPieces();
             const int degree = acceleration_hull_.sourceDegree();
             positions_.resize(pieces * (degree + 1), DIM);
             velocities_.resize(pieces * degree, DIM);
             acceleration_partials_.resize(pieces * (degree - 1), DIM);
+        }
+
+        /** @brief Check that all three control sets have an accepted topology.
+         * @return True after successful preparation, including before the first update.
+         */
+        bool isPrepared() const
+        {
+            return acceleration_hull_.isPrepared();
         }
 
         /** @brief Refresh all controls in piece-major order without allocation.
@@ -1236,7 +1342,7 @@ namespace SplineTrajectory
      * @param polynomial Valid source; copied values do not borrow its lifetime.
      * @param derivative_order Physical derivative order, between zero and the source degree.
      * @param subdivision_depth Binary subdivision depth in [0, 16].
-     * @return Prepared, updated workspace; may allocate; topology and allocation size are caller preconditions.
+     * @return Updated workspace or an empty workspace if the topology is rejected. May allocate.
      */
     template <int DIM, int MaxCoefficients>
     inline ConvexHullWorkspace<DIM> toBezier(const PPolyND<DIM, MaxCoefficients> &polynomial,
