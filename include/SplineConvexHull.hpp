@@ -1064,6 +1064,186 @@ namespace SplineTrajectory
         }
     };
 
+    /** @brief Joint position, velocity and acceleration controls on a shared Bezier subdivision.
+     *
+     * Each source segment starts at its own constant and linear power coefficients. Integrating
+     * acceleration controls twice avoids subtracting nearby positions on short or translated curves.
+     * Use independent ConvexHullWorkspace objects when only a subset of derivatives is needed.
+     * @tparam DIM Spatial dimension of each control point.
+     */
+    template <int DIM>
+    class BezierKinematicsWorkspace
+    {
+    public:
+        using Hull = ConvexHullWorkspace<DIM>;
+        using CoefficientMatrix = typename Hull::CoefficientMatrix;
+        using RowVector = typename Hull::RowVector;
+
+        /** @brief Allocate all three control sets and the acceleration adjoint scratch buffer.
+         * @param polynomial Valid source polynomial of degree at least two.
+         * @param subdivision_depth Binary subdivision depth shared by all three derivatives.
+         * @note As with Hull::prepare(), call update() before inspecting controls or applying the adjoint.
+         */
+        template <int MaxCoefficients>
+        void prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, int subdivision_depth = 0)
+        {
+            acceleration_hull_.prepare(polynomial, {Deriv::Acc, subdivision_depth});
+            const Eigen::Index pieces = acceleration_hull_.numPieces();
+            const int degree = acceleration_hull_.sourceDegree();
+            positions_.resize(pieces * (degree + 1), DIM);
+            velocities_.resize(pieces * degree, DIM);
+            acceleration_partials_.resize(pieces * (degree - 1), DIM);
+        }
+
+        /** @brief Refresh all controls in piece-major order without allocation.
+         * @param polynomial Valid source matching the prepared topology.
+         * @note Requires exclusive access. Integration restarts at each source segment boundary.
+         */
+        template <int MaxCoefficients>
+        void update(const PPolyND<DIM, MaxCoefficients> &polynomial)
+        {
+            acceleration_hull_.update(polynomial);
+            const auto &coefficients = polynomial.coefficients();
+            const int degree = acceleration_hull_.sourceDegree();
+            const int leaves = acceleration_hull_.piecesPerSegment();
+            for (int segment = 0; segment < acceleration_hull_.numSourceSegments(); ++segment)
+            {
+                const int first = segment * leaves;
+                const double width = acceleration_hull_.pieceInfo(first).duration;
+                const double position_step = width / degree;
+                const double velocity_step = width / (degree - 1);
+                RowVector position = coefficients.row(segment * (degree + 1));
+                RowVector velocity = coefficients.row(segment * (degree + 1) + 1);
+                for (int piece = first; piece < first + leaves; ++piece)
+                {
+                    const int p = piece * (degree + 1);
+                    const int v = piece * degree;
+                    const int a = piece * (degree - 1);
+                    // Adjacent leaves share their endpoint values, but retain distinct gradient rows.
+                    positions_.row(p) = position;
+                    velocities_.row(v) = velocity;
+                    for (int i = 0; i < degree - 1; ++i)
+                    {
+                        position += position_step * velocity;
+                        velocity += velocity_step * accelerations().row(a + i);
+                        positions_.row(p + i + 1) = position;
+                        velocities_.row(v + i + 1) = velocity;
+                    }
+                    position += position_step * velocity;
+                    positions_.row(p + degree) = position;
+                }
+            }
+        }
+
+        /** @brief Borrow the shared subdivision and its physical timing.
+         * @return Acceleration workspace with piece indices common to all three outputs.
+         */
+        const Hull &accelerationHull() const &
+        {
+            return acceleration_hull_;
+        }
+
+        /** @brief Borrow position controls.
+         * @return Source degree plus one rows per piece, valid until the next update or preparation.
+         */
+        const CoefficientMatrix &positions() const &
+        {
+            return positions_;
+        }
+
+        /** @brief Borrow velocity controls.
+         * @return Source degree rows per piece, valid until the next update or preparation.
+         */
+        const CoefficientMatrix &velocities() const &
+        {
+            return velocities_;
+        }
+
+        /** @brief Borrow acceleration controls.
+         * @return Source degree minus one rows per piece, valid until the next update or preparation.
+         */
+        const CoefficientMatrix &accelerations() const &
+        {
+            return acceleration_hull_.controls();
+        }
+
+        const Hull &accelerationHull() const && = delete;
+        const CoefficientMatrix &positions() const && = delete;
+        const CoefficientMatrix &velocities() const && = delete;
+        const CoefficientMatrix &accelerations() const && = delete;
+
+        /** @brief Add the joint adjoint, including the duration dependence of both integration steps.
+         * @param position_gradients Partial derivatives matching positions().
+         * @param velocity_gradients Partial derivatives matching velocities().
+         * @param acceleration_gradients Partial derivatives matching accelerations().
+         * @param[in,out] coefficient_gradients Source local-power partials, accumulated in place.
+         * @param[in,out] duration_gradients Direct source duration partials at fixed coefficients.
+         * @pre Updated workspace and matching finite buffers. Inputs and outputs must not alias.
+         * @note Requires exclusive workspace access. Reuses prepared storage.
+         */
+        void backwardAdd(const CoefficientMatrix &position_gradients,
+                         const CoefficientMatrix &velocity_gradients,
+                         const CoefficientMatrix &acceleration_gradients,
+                         Eigen::Ref<CoefficientMatrix> coefficient_gradients,
+                         Eigen::Ref<Eigen::VectorXd> duration_gradients)
+        {
+            assert(acceleration_hull_.isValid());
+            assert(position_gradients.rows() == positions_.rows());
+            assert(velocity_gradients.rows() == velocities_.rows());
+            assert(acceleration_gradients.rows() == accelerations().rows());
+            const int degree = acceleration_hull_.sourceDegree();
+            const int leaves = acceleration_hull_.piecesPerSegment();
+            assert(coefficient_gradients.rows() == acceleration_hull_.numSourceSegments() * (degree + 1));
+            assert(duration_gradients.size() == acceleration_hull_.numSourceSegments());
+            const double position_scale = 1.0 / leaves / degree;
+            const double velocity_scale = 1.0 / leaves / (degree - 1);
+
+            for (int segment = 0; segment < acceleration_hull_.numSourceSegments(); ++segment)
+            {
+                const int first = segment * leaves;
+                const double width = acceleration_hull_.pieceInfo(first).duration;
+                const double position_step = width / degree;
+                const double velocity_step = width / (degree - 1);
+                RowVector position_partial = RowVector::Zero();
+                RowVector velocity_partial = RowVector::Zero();
+                double position_step_partial = 0.0;
+                double velocity_step_partial = 0.0;
+                for (int piece = first + leaves - 1; piece >= first; --piece)
+                {
+                    const int p = piece * (degree + 1);
+                    const int v = piece * degree;
+                    const int a = piece * (degree - 1);
+                    // Carry shared endpoint partials into the preceding leaf of this segment.
+                    position_partial += position_gradients.row(p + degree);
+                    for (int i = degree - 1; i >= 0; --i)
+                    {
+                        position_step_partial += position_partial.dot(velocities_.row(v + i));
+                        velocity_partial += velocity_gradients.row(v + i) + position_step * position_partial;
+                        position_partial += position_gradients.row(p + i);
+                        if (i > 0)
+                        {
+                            const int row = a + i - 1;
+                            velocity_step_partial += velocity_partial.dot(accelerations().row(row));
+                            acceleration_partials_.row(row) =
+                                acceleration_gradients.row(row) + velocity_step * velocity_partial;
+                        }
+                    }
+                }
+                coefficient_gradients.row(segment * (degree + 1)) += position_partial;
+                coefficient_gradients.row(segment * (degree + 1) + 1) += velocity_partial;
+                duration_gradients(segment) +=
+                    position_scale * position_step_partial + velocity_scale * velocity_step_partial;
+            }
+            acceleration_hull_.backwardAdd(acceleration_partials_, coefficient_gradients, duration_gradients);
+        }
+
+    private:
+        Hull acceleration_hull_;
+        CoefficientMatrix positions_;
+        CoefficientMatrix velocities_;
+        CoefficientMatrix acceleration_partials_;
+    };
+
     /** @brief Create an owning Bezier hull for one polynomial or its physical derivative.
      * @param polynomial Valid source; copied values do not borrow its lifetime.
      * @param derivative_order Physical derivative order, between zero and the source degree.

@@ -96,3 +96,28 @@ an affine local-time transform. Its transpose propagates control partials; diffe
 powers gives independent duration partials. The spline adjoint then accounts for interpolation.
 
 [Detailed derivation (中文)](convex_hull_basis_zh.md)
+
+## Joint position, velocity and acceleration
+
+Use `BezierKinematicsWorkspace<D>` for a polynomial of degree n ≥ 2 when a cost needs all three
+sets of controls on the same mesh. The original workspaces remain useful for individual
+derivatives, different subdivision depths or sparse adjoints.
+
+```cpp
+SplineTrajectory::BezierKinematicsWorkspace<3> joint;
+joint.prepare(spline.polynomial(), 1);
+joint.update(spline.polynomial());
+const auto &positions = joint.positions();
+const auto &velocities = joint.velocities();
+const auto &accelerations = joint.accelerations();
+// Compute dP, dV and dA with the shapes of their corresponding controls.
+joint.backwardAdd(dP, dV, dA, coefficient_partials, duration_partials);
+```
+
+The three matrices have n + 1, n and n − 1 rows per piece. Use
+`joint.accelerationHull().pieceInfo(i)` for the shared piece times and source index.
+The joint path converts acceleration directly. For each leaf of duration h, it advances
+velocity by h Aᵢ / (n − 1) and position by h Vᵢ / n. It carries endpoints between adjacent
+leaves and restarts from the source constant and linear coefficients at every segment.
+Both copies of a shared endpoint accept partials. The reverse pass includes both step sizes'
+dependence on the source duration and needs one scratch matrix shaped like the accelerations.

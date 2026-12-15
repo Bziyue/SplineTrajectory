@@ -356,6 +356,69 @@ void checkBezierDimensions()
     }
 }
 
+/** @brief Compare joint controls and their full additive adjoint with three independent conversions. */
+void checkJointKinematics()
+{
+    const std::vector<double> durations{0.15, 1.7, 0.9};
+    for (int count : {3, 4, 6, 8, 11})
+    {
+        const Matrix coefficients = Matrix::Random(3 * count, 3);
+        const auto polynomial = makePolynomial(durations, coefficients, count);
+        SplineTrajectory::BezierKinematicsWorkspace<3> joint;
+        for (int depth : {0, 1, 4})
+        {
+            joint.prepare(polynomial, depth);
+            auto position = SplineTrajectory::toBezier(polynomial, 0, depth);
+            auto velocity = SplineTrajectory::toBezier(polynomial, 1, depth);
+            auto acceleration = SplineTrajectory::toBezier(polynomial, 2, depth);
+            const Matrix dp = Matrix::Random(position.controls().rows(), 3);
+            const Matrix dv = Matrix::Random(velocity.controls().rows(), 3);
+            const Matrix da = Matrix::Random(acceleration.controls().rows(), 3);
+            Matrix dc = Matrix::Ones(coefficients.rows(), 3);
+            Eigen::VectorXd dt = Eigen::VectorXd::Ones(3);
+            Matrix expected_dc = dc;
+            Eigen::VectorXd expected_dt = dt;
+            position.backwardAdd(dp, expected_dc, expected_dt);
+            velocity.backwardAdd(dv, expected_dc, expected_dt);
+            acceleration.backwardAdd(da, expected_dc, expected_dt);
+
+            allocation_test::begin();
+            Eigen::internal::set_is_malloc_allowed(false);
+            joint.update(polynomial);
+            joint.backwardAdd(dp, dv, da, dc, dt);
+            Eigen::internal::set_is_malloc_allowed(true);
+            require(allocation_test::end() == 0, "Joint update or adjoint allocated memory");
+            require(joint.positions().isApprox(position.controls(), 1e-12), "Joint position controls");
+            require(joint.velocities().isApprox(velocity.controls(), 1e-12), "Joint velocity controls");
+            require(joint.accelerations().isApprox(acceleration.controls(), 1e-12), "Joint acceleration controls");
+            require(dc.isApprox(expected_dc, 1e-12), "Joint coefficient gradient");
+            require(dt.isApprox(expected_dt, 1e-12), "Joint duration gradient");
+
+            // Perturb both independent durations and physical coefficients on the same prepared topology.
+            const Matrix direction = Matrix::Random(coefficients.rows(), 3);
+            const Eigen::Vector3d time_direction(0.3, -0.2, 0.1);
+            const auto evaluate = [&](double step)
+            {
+                std::vector<double> times = durations;
+                for (int i = 0; i < 3; ++i)
+                {
+                    times[i] += step * time_direction(i);
+                }
+                joint.update(makePolynomial(times, coefficients + step * direction, count));
+                return dp.cwiseProduct(joint.positions()).sum() + dv.cwiseProduct(joint.velocities()).sum() +
+                       da.cwiseProduct(joint.accelerations()).sum();
+            };
+            const double predicted = ((dc.array() - 1.0) * direction.array()).sum() +
+                                     (dt.array() - 1.0).matrix().dot(time_direction);
+            constexpr double step = 1e-6;
+            const double plus = evaluate(step);
+            const double minus = evaluate(-step);
+            require(relativeError(predicted, (plus - minus) / (2.0 * step)) < 2e-7,
+                    "Joint adjoint directional derivative");
+        }
+    }
+}
+
 /** @brief Compare active leaves against dense adjoints with zeros on skipped rows. */
 void checkActivePieces()
 {
@@ -486,6 +549,7 @@ int main()
         checkWorkspaceAndPieceTimeAdjoint(generator);
         checkUpdateWithOptions();
         checkActivePieces();
+        checkJointKinematics();
         checkFixedTopologyEigenAllocationFree();
         checkBezierDimensions<1>();
         checkBezierDimensions<2>();
