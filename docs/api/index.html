@@ -1815,6 +1815,14 @@ static ConvexHullWorkspace fromPPoly(
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>ConvexHullWorkspace</code></span></p>
 </section>
 
+<section class="api-entry" id="validateTopology" data-search-entry>
+<h4 data-entry-title><code>ConvexHullWorkspace::validateTopology(segments, coefficient_count, options)</code><a class="anchor" href="#validateTopology" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">Checks indices, matrix sizes and derivative multipliers before allocation. A rejected topology clears the workspace on preparation. Factories return an empty workspace on rejection.</span><span data-lang="zh" lang="zh-CN">在分配前检查索引、矩阵尺寸和求导倍率。拓扑无效时，准备操作会清空工作区，工厂函数返回空工作区。</span></p>
+<pre class="signature"><code>static Status validateTopology(int segments, int coefficient_count,
+                               HullOptions options = {}) noexcept;</code></pre>
+<p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span data-lang="en" lang="en">A <code>Status</code> describing the first error. Available memory still limits valid allocations.</span><span data-lang="zh" lang="zh-CN">返回描述首个错误的 <code>Status</code>。通过检查后仍需确保可用内存充足。</span></p>
+</section>
+
 <section class="api-entry" id="configure" data-search-entry>
 <h4 data-entry-title><code>hull.prepare(...)</code><a class="anchor" href="#configure" aria-label="Permalink / 固定链接">#</a></h4>
 <p class="api-description"><span data-lang="en" lang="en">Prepares topology and shared immutable kernel; controls are not valid yet. May allocate and lock the kernel cache.</span><span data-lang="zh" lang="zh-CN">准备拓扑与共享不可变核，控制点尚无效。可能分配并锁定核缓存。</span></p>
@@ -1854,7 +1862,7 @@ void update(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, HullOptions opt
 <div class="table-scroll"><table><thead><tr><th><span data-lang="en" lang="en">API / options</span><span data-lang="zh" lang="zh-CN">接口 / 选项</span></th><th><span data-lang="en" lang="en">Return / meaning</span><span data-lang="zh" lang="zh-CN">返回 / 含义</span></th></tr></thead><tbody>
 <tr id="HullOptions" data-search-entry>
 <td><code>HullOptions {derivative_order, subdivision_depth}</code></td>
-<td><span data-lang="en" lang="en">Default Bezier, position (0), depth 0. Derivative order is between 0 and source degree. Supported depth is 0…16; caller owns feasible memory/index bounds.</span><span data-lang="zh" lang="zh-CN">默认 Bezier、位置（0）、深度 0。导数阶在 0 到源次数之间。支持深度 0…16，调用方负责可用内存与索引范围。</span></td>
+<td><span data-lang="en" lang="en">Bezier controls default to position and depth zero. Order ranges from zero to the source degree and depth from zero to 16.</span><span data-lang="zh" lang="zh-CN">默认计算位置的 Bezier 控制点，细分深度为 0。导数阶数从 0 到源多项式次数，深度取 0 到 16。</span></td>
 </tr>
 <tr id="hull-matches" data-search-entry>
 <td><code>isPrepared / isValid / matches(poly, options)</code></td>
@@ -2215,6 +2223,35 @@ void backwardAdd(const CoefficientMatrix&amp; gdControls, GradientView&amp; grad
 <dt><code>gradient</code></dt><dd><span data-lang="en" lang="en">The coefficient stage’s CoefficientGradientView.</span><span data-lang="zh" lang="zh-CN">coefficient 阶段的 CoefficientGradientView。</span></dd>
 </dl>
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>void</code></span></p>
+</section>
+
+<section class="api-entry" id="backwardActiveAdd" data-search-entry>
+<h4 data-entry-title><code>hull.backwardActiveAdd(gdControls, active_pieces, gradient)</code><a class="anchor" href="#backwardActiveAdd" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">Add partials from selected leaves. Pass strictly increasing zero-based piece indices and a full control-gradient matrix. Skipped rows are never read. An empty list leaves all outputs unchanged.</span><span data-lang="zh" lang="zh-CN">仅累加选中分片的偏导。传入从零开始、严格递增的分片索引，以及完整尺寸的控制点梯度矩阵。未选中的行不会被读取，空列表会保留所有输出。</span></p>
+<pre class="signature"><code>template&lt;class GradientView&gt;
+void backwardActiveAdd(const CoefficientMatrix&amp; gdControls,
+                       const std::vector&lt;int&gt;&amp; active_pieces, GradientView&amp; gradient);
+void backwardActiveAdd(const CoefficientMatrix&amp; gdControls,
+                       const std::vector&lt;int&gt;&amp; active_pieces,
+                       Eigen::Ref&lt;CoefficientMatrix&gt; gdC, Eigen::Ref&lt;Eigen::VectorXd&gt; gdT);</code></pre>
+</section>
+
+<section class="api-entry" id="BezierKinematicsWorkspace" data-search-entry>
+<h4 data-entry-title><code>BezierKinematicsWorkspace&lt;DIM&gt;</code><a class="anchor" href="#BezierKinematicsWorkspace" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">Compute position, velocity and acceleration controls for degree n ≥ 2 on one subdivision. Each piece occupies n + 1, n and n − 1 consecutive rows respectively. The joint adjoint adds all three contributions and their duration partials to initialized buffers.</span><span data-lang="zh" lang="zh-CN">在同一细分上计算次数 n ≥ 2 的位置、速度和加速度控制点。每个分片依次占用 n + 1、n、n − 1 行。联合反传将三组系数和时长偏导累加到已初始化的缓冲区。</span></p>
+<pre class="signature"><code>template&lt;int MaxCoefficients&gt;
+void prepare(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, int subdivision_depth = 0);
+bool isPrepared() const;
+template&lt;int MaxCoefficients&gt;
+void update(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly);
+const Hull&amp; accelerationHull() const &amp;;
+const CoefficientMatrix&amp; positions() const &amp;;
+const CoefficientMatrix&amp; velocities() const &amp;;
+const CoefficientMatrix&amp; accelerations() const &amp;;
+void backwardAdd(const CoefficientMatrix&amp; dP, const CoefficientMatrix&amp; dV,
+                 const CoefficientMatrix&amp; dA, Eigen::Ref&lt;CoefficientMatrix&gt; gdC,
+                 Eigen::Ref&lt;Eigen::VectorXd&gt; gdT);</code></pre>
+<p class="api-description"><span data-lang="en" lang="en">Use <code>accelerationHull().pieceInfo(i)</code> for shared timing. Borrowed controls remain valid until the next update or preparation.</span><span data-lang="zh" lang="zh-CN">通过 <code>accelerationHull().pieceInfo(i)</code> 读取共享时间信息。借用的控制点在下一次更新或准备前有效。</span></p>
 </section>
 
 <section class="api-entry" id="hull-piece-times-view" data-search-entry>
