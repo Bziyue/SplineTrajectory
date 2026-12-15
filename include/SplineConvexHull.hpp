@@ -781,12 +781,10 @@ namespace SplineTrajectory
             // Each contiguous column contains all the weights for a single control.
             const auto &adjoint = kernel_->control_adjoint;
             Eigen::Matrix<double, Count, DIM> normalized = Eigen::Matrix<double, Count, DIM>::Zero();
-            for (int axis = 0; axis < DIM; ++axis)
+            for (Eigen::Index row = 0; row < partials.rows(); ++row)
             {
-                for (Eigen::Index row = 0; row < partials.rows(); ++row)
-                {
-                    normalized.col(axis) += adjoint.col(row).template head<Count>() * partials(row, axis);
-                }
+                const auto weights = adjoint.col(row).template head<Count>();
+                normalized.noalias() += weights * partials.row(row);
             }
 
             // The coefficient for power k includes T^k. Its direct duration derivative is k/T times its value.
