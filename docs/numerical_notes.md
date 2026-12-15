@@ -12,17 +12,23 @@ For positive durations, let R be the longest duration divided by the shortest. C
 use the scalar tridiagonal solve throughout. Quintic and septic splines select one strategy
 for both construction and the coefficient adjoint when the durations change.
 
-| Spline | Block LDLT | Equilibrated LDLT with residual correction | Normalized pivoted band |
+For a pair of adjacent pieces, divide the longest duration by the **larger** duration of
+the pair. Let P be the largest such ratio over the mesh. A single short piece can increase
+R without increasing P. The following thresholds are rounded.
+
+| Spline | Direct LDLT | Equilibrated LDLT with residual correction | Normalized pivoted band |
 | --- | ---: | ---: | ---: |
-| Quintic | R < 23.00 | 23.00 ≤ R < 406.37 | R ≥ 406.37 |
-| Septic | R < 4.34 | 4.34 ≤ R < 36.76 | R ≥ 36.76 |
+| Quintic | R < 23.00 | 23.00 ≤ R < 8192 and P < 406.37 | R ≥ 8192 or P ≥ 406.37 |
+| Septic | R < 4.34 | 4.34 ≤ R < 222.86 and P < 36.76 | R ≥ 222.86 or P ≥ 36.76 |
 
 These rounded thresholds estimate roundoff amplification. For degree d and double precision
 epsilon ε, the block estimate is ε R^(d−2). Multiplying it by 2 d! R estimates the effect on the
-highest derivative jump. The block solve applies a correction when the latter estimate reaches
-√ε. When the block estimate itself reaches √ε, both passes switch to normalized interpolation
-equations with partial pivoting. This avoids subtracting large local and adjoint terms in
-the physical Hermite map. Accurate coefficients alone do not imply an accurate pullback.
+highest derivative jump. The block solve applies two corrections when the latter estimate
+reaches √ε. For isolated short pieces the pivoted band takes over at ε R^(d−2) ≥ ε^(1/4).
+Adjacent short pieces can amplify input rounding at their shared knot, so the band also takes
+over at ε P^(d−2) ≥ √ε. Only the intermediate range requires an extra scan for adjacent pieces.
+For example, the septic meshes (1, 1/64, 1) and (1, 1/64, 1/64) have the same R. The first
+uses equilibrated LDLT and the second uses the pivoted band.
 
 The pivoted band uses `long double` internally and costs more per segment. Its storage is
 reserved when the segment count changes. No solver clips durations or changes the input time

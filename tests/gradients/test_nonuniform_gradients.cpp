@@ -152,6 +152,29 @@ namespace
         checkGradient(spline.backward(spline.energyCoefficientPartials(), spline.energyDurationPartials()));
     }
 
+    /** @brief Distinguish adjacent and separated short pieces at the same duration ratio.
+     * @tparam Degree Quintic or septic interpolation degree.
+     * @param h Short duration in the extended LDLT range relative to a unit segment.
+     */
+    template <int Degree>
+    void checkShortPairSelection(double h)
+    {
+        using SplineTrajectory::detail::KnotSolve;
+        using Kernel = SplineTrajectory::detail::SplineKernel<1, Degree>;
+        const auto select = [](const std::vector<double> &durations)
+        {
+            const auto bounds = std::minmax_element(durations.begin(), durations.end());
+            return SplineTrajectory::detail::selectKnotSolve<Degree, Kernel::kWaypointGradientScale>(
+                durations, *bounds.first, *bounds.second);
+        };
+
+        require(select({1.0, h, 1.0, h}) == KnotSolve::Refined, "Separated short segments");
+        require(select({1.0, h, h, 1.0}) == KnotSolve::Scaled, "Adjacent short segments");
+        require(select({h, h, 1.0}) == KnotSolve::Scaled, "Short pair at start");
+        require(select({1.0, h, h}) == KnotSolve::Scaled, "Short pair at end");
+        require(select({2.0, 2.0 * h, 2.0, 2.0 * h}) == KnotSolve::Refined, "Time unit invariance");
+    }
+
     /** @brief Check all three spline families against exact rational interpolation results. */
     void checkNonuniformGradients()
     {
@@ -193,6 +216,8 @@ namespace
         checkAdjacentShortSegments<5>(1.0 / 512);
         checkAdjacentShortSegments<7>(1.0 / 16);
         checkAdjacentShortSegments<7>(1.0 / 64);
+        checkShortPairSelection<5>(1.0 / 512);
+        checkShortPairSelection<7>(1.0 / 64);
     }
 } // namespace
 

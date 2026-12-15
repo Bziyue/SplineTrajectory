@@ -2644,6 +2644,7 @@ namespace SplineTrajectory
         inline constexpr int kCorrectionPasses = 2;
 
         /** @brief Choose the knot equations from the duration spread.
+         * @param durations Positive segment durations in knot order.
          * @param shortest_s Shortest segment duration in seconds, strictly positive.
          * @param longest_s Longest segment duration in seconds.
          * @return Common numerical strategy for the primal and adjoint solves.
@@ -2651,30 +2652,54 @@ namespace SplineTrajectory
          *       not the condition number of the complete knot system.
          */
         template <int Degree, int GradientScale>
-        KnotSolve selectKnotSolve(double shortest_s, double longest_s)
+        KnotSolve selectKnotSolve(const std::vector<double> &durations, double shortest_s, double longest_s)
         {
             constexpr double kEpsilon = std::numeric_limits<double>::epsilon();
             const double roundoff_limit = std::sqrt(kEpsilon);
-            const double ratio = longest_s / shortest_s;
 
             // Velocity blocks of the knot system scale as h^(2-degree).
-            double block_roundoff = kEpsilon;
-            for (int power = 0; power < Degree - 2; ++power)
+            const auto blockRoundoff = [](double ratio)
             {
-                block_roundoff *= ratio;
-            }
+                double estimate = kEpsilon;
+                for (int power = 0; power < Degree - 2; ++power)
+                {
+                    estimate *= ratio;
+                }
+                return estimate;
+            };
 
             // The highest derivative jump contains one more inverse power of h.
+            const double ratio = longest_s / shortest_s;
+            const double block_roundoff = blockRoundoff(ratio);
             const double gradient_roundoff = std::abs(GradientScale) * block_roundoff * ratio;
             if (gradient_roundoff < roundoff_limit)
             {
                 return KnotSolve::Direct;
             }
 
-            // Refining the knot solve cannot restore bits lost when the Hermite pullback
-            // subtracts large endpoint contributions. Switch both solves to interpolation
-            // equations once the block estimate consumes half the double significand.
-            return block_roundoff >= roundoff_limit ? KnotSolve::Scaled : KnotSolve::Refined;
+            if (block_roundoff < roundoff_limit)
+            {
+                return KnotSolve::Refined;
+            }
+
+            // With the full adjoint polynomial, isolated short pieces can use the
+            // equilibrated factors while the estimate retains a quarter of the significand.
+            const double isolated_limit = std::sqrt(roundoff_limit);
+            if (block_roundoff >= isolated_limit)
+            {
+                return KnotSolve::Scaled;
+            }
+
+            // A knot between two short pieces is more sensitive to input rounding.
+            // Only meshes in the extended LDLT range need this additional check.
+            double shortest_pair_s = longest_s;
+            for (std::size_t index = 1; index < durations.size(); ++index)
+            {
+                const double larger_s = std::max(durations[index - 1], durations[index]);
+                shortest_pair_s = std::min(shortest_pair_s, larger_s);
+            }
+            return blockRoundoff(longest_s / shortest_pair_s) >= roundoff_limit ? KnotSolve::Scaled
+                                                                                : KnotSolve::Refined;
         }
 
         /** @brief Physical input and polynomial storage owned once by the public spline.
@@ -4055,7 +4080,8 @@ namespace SplineTrajectory
                     powers.h4_inv = powers.h3_inv * powers.h_inv;
                     powers.h5_inv = powers.h4_inv * powers.h_inv;
                 }
-                strategy_ = detail::selectKnotSolve<kDegree, kWaypointGradientScale>(shortest_s, longest_s);
+                strategy_ = detail::selectKnotSolve<kDegree, kWaypointGradientScale>(data.time_segments_,
+                                                                                     shortest_s, longest_s);
             }
 
             /** @brief Assemble one knot's stationarity equation for half the integrated squared derivative.
@@ -4905,7 +4931,8 @@ namespace SplineTrajectory
                     powers.h6_inv = powers.h5_inv * powers.h_inv;
                     powers.h7_inv = powers.h6_inv * powers.h_inv;
                 }
-                strategy_ = detail::selectKnotSolve<kDegree, kWaypointGradientScale>(shortest_s, longest_s);
+                strategy_ = detail::selectKnotSolve<kDegree, kWaypointGradientScale>(data.time_segments_,
+                                                                                     shortest_s, longest_s);
             }
 
             /** @brief Assemble one knot's stationarity equation for half the integrated squared derivative.
