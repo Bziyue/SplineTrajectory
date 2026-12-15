@@ -2804,21 +2804,24 @@ namespace SplineTrajectory
                 const int size = static_cast<int>(rows_.size());
                 for (int column = 0; column < size; ++column)
                 {
-                    std::swap(rows_[column].rhs, rows_[rows_[column].pivot].rhs);
+                    auto &current = rows_[column];
+                    std::swap(current.rhs, rows_[current.pivot].rhs);
+                    const Scalar pivot_rhs = current.rhs;
                     for (int row = column + 1; row < std::min(size, column + kLower + 1); ++row)
                     {
-                        rows_[row].rhs -= entry(row, column) * rows_[column].rhs;
+                        rows_[row].rhs -= entry(row, column) * pivot_rhs;
                     }
                 }
 
                 // The upper factor includes fill introduced by pivoting.
                 for (int row = size - 1; row >= 0; --row)
                 {
+                    Scalar rhs = rows_[row].rhs;
                     for (int column = row + 1; column < std::min(size, row + kUpper + 1); ++column)
                     {
-                        rows_[row].rhs -= entry(row, column) * rows_[column].rhs;
+                        rhs -= entry(row, column) * rows_[column].rhs;
                     }
-                    rows_[row].rhs /= entry(row, row);
+                    rows_[row].rhs = rhs / entry(row, row);
                 }
             }
 
@@ -2828,21 +2831,25 @@ namespace SplineTrajectory
                 const int size = static_cast<int>(rows_.size());
                 for (int row = 0; row < size; ++row)
                 {
-                    rows_[row].rhs /= entry(row, row);
+                    const Scalar rhs = rows_[row].rhs / entry(row, row);
+                    rows_[row].rhs = rhs;
                     for (int column = row + 1; column < std::min(size, row + kUpper + 1); ++column)
                     {
-                        rows_[column].rhs -= entry(row, column) * rows_[row].rhs;
+                        rows_[column].rhs -= entry(row, column) * rhs;
                     }
                 }
 
                 // Each transposed lower elimination precedes the inverse row swap.
                 for (int column = size - 1; column >= 0; --column)
                 {
+                    auto &current = rows_[column];
+                    Scalar rhs = current.rhs;
                     for (int row = column + 1; row < std::min(size, column + kLower + 1); ++row)
                     {
-                        rows_[column].rhs -= entry(row, column) * rows_[row].rhs;
+                        rhs -= entry(row, column) * rows_[row].rhs;
                     }
-                    std::swap(rows_[column].rhs, rows_[rows_[column].pivot].rhs);
+                    current.rhs = rhs;
+                    std::swap(current.rhs, rows_[current.pivot].rhs);
                 }
             }
 
@@ -2888,11 +2895,26 @@ namespace SplineTrajectory
             {
                 const int base = segment * (Degree + 1);
                 const int first = segment * Degree + kClamped;
-                const int equations = segment + 1 < data.num_segments_ ? Degree : kClamped + 1;
                 const auto &coefficients = data.trajectory_.coefficients();
+                if (segment + 1 < data.num_segments_)
+                {
+                    // The next piece stores all continuous derivatives at this knot.
+                    // Only the constant highest derivative must come from the current piece.
+                    const int next = base + Degree + 1;
+                    Scalar partial = -rows_[first + Degree - 1].rhs * Degree * powers_[Degree - 1] *
+                                     coefficients(base + Degree, axis);
+                    for (int order = 1; order < Degree; ++order)
+                    {
+                        partial -= rows_[first + order - 1].rhs * order * powers_[order - 1] *
+                                   coefficients(next + order, axis);
+                    }
+                    return partial;
+                }
+
+                // Evaluate the last right endpoint from its own coefficients.
                 const Scalar duration_s = data.time_segments_[segment];
                 Scalar partial = 0;
-                for (int order = 0; order < equations; ++order)
+                for (int order = 0; order <= kClamped; ++order)
                 {
                     Scalar derivative = 0;
                     for (int k = Degree; k > order; --k)

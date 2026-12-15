@@ -87,6 +87,63 @@ namespace
         }
     }
 
+    /** @brief Check the energy pullback on two successive short pieces with nonzero endpoint data.
+     * @tparam Degree Quintic or septic interpolation degree.
+     * @param h Duration of each short piece in seconds.
+     */
+    template <int Degree>
+    void checkAdjacentShortSegments(double h)
+    {
+        using Spline = SplineTrajectory::SplineND<3, Degree>;
+        constexpr int kOrder = (Degree + 1) / 2;
+        constexpr double kFactorial = kOrder == 3 ? 6.0 : 24.0;
+        const Eigen::Vector3d direction(1.0, -0.5, 0.25);
+
+        // Sample p(t) = direction * t^kOrder on [-1, 1]. All samples are exact binary fractions.
+        const std::vector<double> durations{1.0, h, h, 1.0 - 2.0 * h};
+        const std::array<double, 5> knots{-1.0, 0.0, h, 2.0 * h, 1.0};
+        typename Spline::WaypointMatrix waypoints(knots.size(), 3);
+        for (std::size_t i = 0; i < knots.size(); ++i)
+        {
+            waypoints.row(i) = std::pow(knots[i], kOrder) * direction.transpose();
+        }
+
+        SplineTrajectory::BoundaryConditions<3> boundary;
+        boundary.end.v = kOrder * direction;
+        boundary.end.a = kOrder * (kOrder - 1) * direction;
+        if constexpr (Degree == 5)
+        {
+            boundary.start.v = boundary.end.v;
+            boundary.start.a = -boundary.end.a;
+        }
+        else
+        {
+            boundary.start.v = -boundary.end.v;
+            boundary.start.a = boundary.end.a;
+            boundary.end.j = kFactorial * direction;
+            boundary.start.j = -boundary.end.j;
+        }
+
+        Spline spline;
+        require(spline.update(durations, waypoints, knots.front(), boundary).ok(), "Adjacent short segments");
+
+        // The energy integrand is constant. With clamped data fixed, its first variation
+        // depends only on the total duration, with derivative equal to minus the integrand.
+        const double density = kFactorial * kFactorial * direction.squaredNorm();
+        checkScalar(spline.energy(), 2.0 * density, "Constant energy density");
+        const auto checkGradient = [density](const typename Spline::Gradients &gradient)
+        {
+            constexpr double kWaypointTolerance = 1e-8;
+            require(gradient.waypoints.norm() <= kWaypointTolerance * density, "Stationary waypoint gradients");
+            for (int i = 0; i < gradient.size(); ++i)
+            {
+                checkScalar(gradient.durations(i), -density, "Short mesh duration gradient");
+            }
+        };
+        checkGradient(spline.energyGradient());
+        checkGradient(spline.backward(spline.energyCoefficientPartials(), spline.energyDurationPartials()));
+    }
+
     /** @brief Check all three spline families against exact rational interpolation results. */
     void checkNonuniformGradients()
     {
@@ -119,6 +176,9 @@ namespace
                                  41130.00440168211, 2268265.462237699},
                        Reference{1.0 / 1024, -4761412.612793971, -5099.430723128265, 4776710.9049633555,
                                  11887545.156807695, 9784113127.365025}});
+
+        checkAdjacentShortSegments<5>(1.0 / 512);
+        checkAdjacentShortSegments<7>(1.0 / 64);
     }
 } // namespace
 
