@@ -841,9 +841,25 @@ namespace SplineTrajectory
             double measure_partial = 0.0;
         };
 
+        enum class BasisPacking
+        {
+            None,
+            Positions,
+            StatePairs
+        };
+
         // One 512-bit vector of doubles, also usable as two or four smaller Eigen packets.
-        static constexpr int kPositionBlockSize = 8;
-        using PositionBlock = Eigen::Matrix<double, kPositionBlockSize, Spline::kCoefficientCount>;
+        static constexpr int kBlockRows = 8;
+        static constexpr int kStateRows = kJerk + 1;
+        static constexpr int kPairSize = 2;
+        static_assert(kBlockRows == kPairSize * kStateRows);
+        // Pairing amortizes coefficient loads when one P/V/A/J column fits in a SIMD packet.
+        template <int Order>
+        static constexpr bool kPackStatePairs =
+            Eigen::internal::packet_traits<double>::size >= kStateRows &&
+            (Order == kAcceleration || Order == kJerk);
+
+        using BasisBlock = Eigen::Matrix<double, kBlockRows, Spline::kCoefficientCount>;
 
         /** @brief Fixed topology and encoding, unchanged during a solve. */
         struct PreparedData
@@ -853,7 +869,8 @@ namespace SplineTrajectory
             DecisionLayout layout;
             Eigen::VectorXd initial_variables;
             SplineVector<QuadratureNode> nodes;
-            SplineVector<PositionBlock> position_blocks;
+            SplineVector<BasisBlock> basis_blocks;
+            BasisPacking packing = BasisPacking::None;
             int num_segments = 0;
             bool sample_capability = false;
             Status status{ErrorCode::NotPrepared, "Optimizer is not prepared"};
@@ -1252,10 +1269,10 @@ namespace SplineTrajectory
 
         /** @brief Allocate evaluation buffers and precompute the normalized quadrature basis.
          * @return Success or an unsupported sample-count status; requires a valid decision layout.
-         * @param pack_positions Prepare contiguous position bases for a position-only objective.
+         * @param packing Optional layout for contiguous integral basis blocks.
          * @note Mutates owned storage during preparation only; evaluation reuses these buffers.
          */
-        Status prepareEvaluationStorage(bool pack_positions)
+        Status prepareEvaluationStorage(BasisPacking packing)
         {
             const int segment_count = prepared_.num_segments;
             const auto &options = prepared_.options;
@@ -1289,17 +1306,26 @@ namespace SplineTrajectory
                 node.state_basis = node.basis.template topRows<kJerk + 1>();
             }
 
-            // The last incomplete block and all recording paths use the regular node array.
-            const auto blocks = pack_positions && !prepared_.sample_capability
-                                    ? prepared_.nodes.size() / kPositionBlockSize
-                                    : 0;
-            prepared_.position_blocks.resize(blocks);
+            // Pack complete blocks only. Recording and incomplete tails use the regular node array.
+            prepared_.packing = prepared_.sample_capability ? BasisPacking::None : packing;
+            const bool positions = prepared_.packing == BasisPacking::Positions;
+            const int lanes = positions ? kBlockRows : kPairSize;
+            const auto blocks = prepared_.packing == BasisPacking::None ? 0 : prepared_.nodes.size() / lanes;
+            prepared_.basis_blocks.resize(blocks);
             for (std::size_t block = 0; block < blocks; ++block)
             {
-                for (int lane = 0; lane < kPositionBlockSize; ++lane)
+                auto &basis = prepared_.basis_blocks[block];
+                for (int lane = 0; lane < lanes; ++lane)
                 {
-                    const auto &node = prepared_.nodes[block * kPositionBlockSize + lane];
-                    prepared_.position_blocks[block].row(lane) = node.basis.row(kPosition);
+                    const auto &node = prepared_.nodes[block * lanes + lane];
+                    if (positions)
+                    {
+                        basis.row(lane) = node.basis.row(kPosition);
+                    }
+                    else
+                    {
+                        basis.template middleRows<kStateRows>(lane * kStateRows) = node.state_basis;
+                    }
                 }
             }
             buffers_.prepare(segment_count, auxiliary, static_cast<Eigen::Index>(sample_count));
@@ -1335,12 +1361,12 @@ namespace SplineTrajectory
          * @param problem Physical reference input, copied before changing potentially aliased state.
          * @param options Fixed integration and energy settings.
          * @param need_samples Whether the objective requires recorded sample storage.
-         * @param pack_positions Whether the integral only uses position and explicit time.
+         * @param packing Optional basis layout selected by the integrand derivative order.
          * @return Success or a preparation failure that leaves no usable candidate.
          * @note Requires exclusive access; allocation and user map exceptions follow prepare().
          */
         Status prepareImpl(const Problem &problem, const OptimizerOptions &options, bool need_samples,
-                           bool pack_positions)
+                           BasisPacking packing)
         {
             // Snapshot first: callers may pass this optimizer's current problem view.
             Problem snapshot = problem;
@@ -1361,7 +1387,7 @@ namespace SplineTrajectory
             {
                 return failPreparation(layout);
             }
-            const Status storage = prepareEvaluationStorage(pack_positions);
+            const Status storage = prepareEvaluationStorage(packing);
             if (!storage)
             {
                 return failPreparation(storage);
@@ -1558,13 +1584,21 @@ namespace SplineTrajectory
         {
             using O = detail::Plain<Objective>;
             validateObjective<O>();
-            bool pack_positions = false;
+            BasisPacking packing = BasisPacking::None;
             if constexpr (IntegralStage<O>::valid)
             {
                 using Cost = detail::Plain<decltype(detail::unwrap(objective.integral))>;
-                pack_positions = detail::IntegralDerivativeOrder<Cost>::value == kPosition;
+                constexpr int order = detail::IntegralDerivativeOrder<Cost>::value;
+                if constexpr (order == kPosition)
+                {
+                    packing = BasisPacking::Positions;
+                }
+                else if constexpr (kPackStatePairs<order>)
+                {
+                    packing = BasisPacking::StatePairs;
+                }
             }
-            return prepareImpl(problem, options, SampleStage<O>::present, pack_positions);
+            return prepareImpl(problem, options, SampleStage<O>::present, packing);
         }
 
         /** @brief Check whether the layout and initial candidate were prepared.
@@ -2283,24 +2317,21 @@ namespace SplineTrajectory
         /** @brief Evaluate one point and pull its partials back to normalized coefficients and time.
          * @param[in,out] integral Returns unweighted cost and physical partials. Parallel calls must be reentrant.
          * @param point Quadrature location on the source time axis, in seconds.
-         * @param coefficients Ascending powers on the unit interval.
+         * @param values Normalized state rows beginning with position.
+         * @param coefficients Ascending powers used for the separate snap evaluation.
          * @param powers Duration powers for recording the physical position basis.
          * @param scale Inverse duration powers for this segment.
          * @param record Whether to retain this point in the segment's exclusive sample range.
          * @param[in,out] sum Cost and partials for this segment.
          * @return Success or the original callback failure.
          */
-        template <int Order, class Integral>
+        template <int Order, class Integral, class Values>
         Status integratePoint(Integral &integral, const IntegralPointInfo &point,
-                              const SegmentCoefficients &coefficients, const SegmentPowers &powers,
-                              const DerivativeScales &scale, bool record, IntegralAccumulator &sum)
+                              const Values &values, const SegmentCoefficients &coefficients,
+                              const SegmentPowers &powers, const DerivativeScales &scale, bool record,
+                              IntegralAccumulator &sum)
         {
-            // Two or four packed rows keep the small product vectorized. Only materialize
-            // the physical derivatives used by the callback or a recorded sample.
             const auto &node = prepared_.nodes[point.step_index];
-            constexpr int rows = Order <= kVelocity ? kVelocity + 1 : kJerk + 1;
-            const Eigen::Matrix<double, rows, DIM> values =
-                node.state_basis.template topRows<rows>() * coefficients;
             IntegralState<DIM> state;
             state.p = values.row(kPosition).transpose();
             if (Order >= kVelocity || record)
@@ -2345,6 +2376,23 @@ namespace SplineTrajectory
             return Status::success();
         }
 
+        /** @brief Evaluate eight packed basis rows with contiguous loads across states or samples.
+         * @param basis Unit-interval rows for a full block.
+         * @param coefficients Ascending normalized powers.
+         * @return Values in the same row order as the prepared block.
+         */
+        static Eigen::Matrix<double, kBlockRows, DIM> evaluateBlock(const BasisBlock &basis,
+                                                                   const SegmentCoefficients &coefficients)
+        {
+            using Values = Eigen::Matrix<double, kBlockRows, DIM>;
+            Values values = Values::Zero();
+            for (int power = 0; power < Spline::kCoefficientCount; ++power)
+            {
+                values.noalias() += basis.col(power) * coefficients.row(power);
+            }
+            return values;
+        }
+
         /** @brief Integrate a full block of position-only queries without recording samples.
          * @param[in,out] integral Callback invoked once per lane in the original quadrature order.
          * @param coefficients Segment coefficients on the unit interval.
@@ -2358,20 +2406,16 @@ namespace SplineTrajectory
                                       int first, IntegralAccumulator &sum)
         {
             // Contiguous basis columns evaluate several physical positions per vector instruction.
-            const auto &basis = prepared_.position_blocks[first / kPositionBlockSize];
-            using Values = Eigen::Matrix<double, kPositionBlockSize, DIM>;
-            Values positions = Values::Zero();
-            for (int power = 0; power < Spline::kCoefficientCount; ++power)
-            {
-                positions.noalias() += basis.col(power) * coefficients.row(power);
-            }
+            const auto &basis = prepared_.basis_blocks[first / kBlockRows];
+            using Values = Eigen::Matrix<double, kBlockRows, DIM>;
+            const Values positions = evaluateBlock(basis, coefficients);
 
             const int steps = prepared_.options.integration_steps;
             const double duration_s = state_.durations[segment];
             const double step_s = duration_s * (1.0 / steps);
             const double start_s = state_.spline.breakpoints()[segment];
             Values weighted;
-            for (int lane = 0; lane < kPositionBlockSize; ++lane)
+            for (int lane = 0; lane < kBlockRows; ++lane)
             {
                 const int step = first + lane;
                 const auto point = integralPoint(segment, step, duration_s, step_s, start_s);
@@ -2398,7 +2442,7 @@ namespace SplineTrajectory
             }
 
             // Switch the vectorization axis to powers for the transpose. Preserve node summation order.
-            for (int lane = 0; lane < kPositionBlockSize; ++lane)
+            for (int lane = 0; lane < kBlockRows; ++lane)
             {
                 const auto powers = prepared_.nodes[first + lane].basis.row(kPosition);
                 sum.coefficients.noalias() += powers.transpose() * weighted.row(lane);
@@ -2433,33 +2477,63 @@ namespace SplineTrajectory
             int step = 0;
             if constexpr (Order == kPosition)
             {
-                // A different objective may have been used for preparation. Empty storage selects scalar nodes.
-                if (!record)
+                // A different objective may have been used for preparation. Check its layout before reuse.
+                if (!record && prepared_.packing == BasisPacking::Positions)
                 {
-                    for (std::size_t block = 0; block < prepared_.position_blocks.size(); ++block)
+                    for (std::size_t block = 0; block < prepared_.basis_blocks.size(); ++block)
                     {
                         const auto status = integratePositionBlock(integral, coefficients, segment, step, sum);
                         if (!status)
                         {
                             return {std::numeric_limits<double>::infinity(), status};
                         }
-                        step += kPositionBlockSize;
+                        step += kBlockRows;
+                    }
+                }
+            }
+
+            // Keep callbacks, state pullbacks and error indices in the original node order.
+            const auto process = [&](const auto &values, bool retain)
+            {
+                const auto point = integralPoint(segment, step, duration_s, step_s, start_s);
+                auto status = integratePoint<Order>(integral, point, values, coefficients, powers, scale,
+                                                    retain, sum);
+                if (!status && status.index < 0)
+                {
+                    status.index = segment * (steps + 1) + step;
+                }
+                ++step;
+                return status;
+            };
+            if constexpr (kPackStatePairs<Order>)
+            {
+                if (!record && prepared_.packing == BasisPacking::StatePairs)
+                {
+                    for (const auto &basis : prepared_.basis_blocks)
+                    {
+                        const auto values = evaluateBlock(basis, coefficients);
+                        auto status = process(values.template topRows<kStateRows>(), false);
+                        if (status)
+                        {
+                            status = process(values.template bottomRows<kStateRows>(), false);
+                        }
+                        if (!status)
+                        {
+                            return {std::numeric_limits<double>::infinity(), status};
+                        }
                     }
                 }
             }
 
             // Include both endpoints. Each side of a shared knot gets half weight.
-            for (; step <= steps; ++step)
+            constexpr int rows = Order <= kVelocity ? kVelocity + 1 : kStateRows;
+            while (step <= steps)
             {
-                const auto point = integralPoint(segment, step, duration_s, step_s, start_s);
-                auto status =
-                    integratePoint<Order>(integral, point, coefficients, powers, scale, record, sum);
+                const auto &basis = prepared_.nodes[step].state_basis;
+                const Eigen::Matrix<double, rows, DIM> values = basis.template topRows<rows>() * coefficients;
+                const auto status = process(values, record);
                 if (!status)
                 {
-                    if (status.index < 0)
-                    {
-                        status.index = segment * (steps + 1) + step;
-                    }
                     return {std::numeric_limits<double>::infinity(), status};
                 }
             }
