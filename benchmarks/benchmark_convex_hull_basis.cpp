@@ -176,6 +176,96 @@ namespace
                                 static_cast<int>(representation.controls().rows()), elapsed});
     }
 
+    /** @brief Compare equivalent joint and independent updates and sparse and dense adjoints.
+     * @param[in,out] measurements Destination rows with elapsed nanoseconds per call.
+     * @param[in,out] generator Seeded source of the common polynomial and control partials.
+     */
+    void addKinematicsMeasurements(std::vector<Measurement> &measurements, std::mt19937 &generator)
+    {
+        constexpr int segments = 32;
+        constexpr int degree = 7;
+        constexpr int depth = 1;
+        const PPoly polynomial = makePolynomial(segments, degree, generator);
+        auto position = Hull::fromPPoly(polynomial, {0, depth});
+        auto velocity = Hull::fromPPoly(polynomial, {1, depth});
+        auto acceleration = Hull::fromPPoly(polynomial, {2, depth});
+        SplineTrajectory::BezierKinematicsWorkspace<3> joint;
+        joint.prepare(polynomial, depth);
+        joint.update(polynomial);
+
+        const Matrix dp = makeGradients(position.controls().rows(), generator);
+        const Matrix dv = makeGradients(velocity.controls().rows(), generator);
+        const Matrix da = makeGradients(acceleration.controls().rows(), generator);
+        Matrix coefficients = Matrix::Zero(segments * (degree + 1), 3);
+        Eigen::VectorXd durations = Eigen::VectorXd::Zero(segments);
+        const int total = static_cast<int>(dp.rows() + dv.rows() + da.rows());
+        const auto measure_all = [&](const char *direction, auto operation)
+        {
+            measurements.push_back({"kinematics", segments, degree, 2, "Bezier", depth, direction, total,
+                                    medianNanoseconds(operation)});
+        };
+
+        measure_all("independent_update",
+                    [&]()
+                    {
+                        position.update(polynomial);
+                        velocity.update(polynomial);
+                        acceleration.update(polynomial);
+                        benchmark_sink += position.controls()(dp.rows() - 1, 0) +
+                                          velocity.controls()(dv.rows() - 1, 0) +
+                                          acceleration.controls()(da.rows() - 1, 0);
+                    });
+        measure_all("joint_update",
+                    [&]()
+                    {
+                        joint.update(polynomial);
+                        benchmark_sink += joint.positions()(dp.rows() - 1, 0) +
+                                          joint.velocities()(dv.rows() - 1, 0) +
+                                          joint.accelerations()(da.rows() - 1, 0);
+                    });
+        measure_all("independent_backward_add",
+                    [&]()
+                    {
+                        position.backwardAdd(dp, coefficients, durations);
+                        velocity.backwardAdd(dv, coefficients, durations);
+                        acceleration.backwardAdd(da, coefficients, durations);
+                        benchmark_sink += coefficients(0, 0) + durations(segments - 1);
+                    });
+        measure_all("joint_backward_add",
+                    [&]()
+                    {
+                        joint.backwardAdd(dp, dv, da, coefficients, durations);
+                        benchmark_sink += coefficients(0, 0) + durations(segments - 1);
+                    });
+
+        // Time just the adjoint. Both paths receive the same position partials on every eighth leaf.
+        Matrix masked = Matrix::Zero(dp.rows(), 3);
+        std::vector<int> active;
+        for (int piece = 0; piece < position.numPieces(); piece += 8)
+        {
+            active.push_back(piece);
+            const int first = piece * (degree + 1);
+            masked.middleRows(first, degree + 1) = dp.middleRows(first, degree + 1);
+        }
+        const double dense_time = medianNanoseconds(
+            [&]()
+            {
+                position.backwardAdd(masked, coefficients, durations);
+                benchmark_sink += coefficients(0, 0) + durations(0);
+            });
+        const double active_time = medianNanoseconds(
+            [&]()
+            {
+                position.backwardActiveAdd(dp, active, coefficients, durations);
+                benchmark_sink += coefficients(0, 0) + durations(0);
+            });
+        const int rows = static_cast<int>(dp.rows());
+        measurements.push_back(
+            {"sparse", segments, degree, 0, "Bezier", depth, "dense_backward_add", rows, dense_time});
+        measurements.push_back(
+            {"sparse", segments, degree, 0, "Bezier", depth, "active_backward_add", rows, active_time});
+    }
+
     void writeCsv(const std::string &path, const std::vector<Measurement> &measurements)
     {
         std::ofstream stream(path);
@@ -269,6 +359,7 @@ int main(int argc, char **argv)
         addWorkspaceMeasurement(measurements, "degree", polynomial, degree_segments, degree, 0, 0, generator);
     }
 
+    addKinematicsMeasurements(measurements, generator);
     const std::string csv_path = argc > 1 ? argv[1] : "convex_hull_benchmark.csv";
     writeCsv(csv_path, measurements);
 

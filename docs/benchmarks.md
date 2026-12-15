@@ -152,3 +152,44 @@ the gradient tolerance. Both 32-segment cases exhausted the iteration budget (co
 Rounding changes can alter the line search and the number of evaluations. The 8-segment
 position solve saved 80 evaluations, while the jerk solve took 13 more. Compare fixed
 candidates separately when measuring the cost of a single evaluation.
+
+## Bezier workspace comparisons
+
+The [raw timings](convex_hull_benchmark.csv) come from the native
+[`benchmark_convex_hull_basis` executable](../benchmarks/benchmark_convex_hull_basis.cpp).
+Pass an output CSV path as its first argument. Each row reports the median of nine timed
+batches on one core of the Ryzen 7 9700X. Preparation is outside the timed loop for workspace
+updates and additive adjoints. The `forward` rows include workspace construction.
+
+The last six rows use 32 nonuniform 3D septic segments with one subdivision. The
+`kinematics` rows cover all three physical derivatives through order 2, with 1,344 controls
+in total. The `sparse` rows use position partials on every eighth leaf, with the other rows
+zeroed for the dense reference. Selection and cost evaluation are outside the timed region.
+
+| Operation | Reference (µs) | Alternative (µs) |
+| --- | ---: | ---: |
+| Update position, velocity and acceleration | 1.830 independent | 1.069 joint |
+| Add all three adjoints | 1.940 independent | 1.310 joint |
+| Add position adjoint at 12.5% activity | 0.637 dense | 0.137 active leaves |
+
+## Changing-duration evaluation check
+
+A separate single-core check compares `aed10db` / `8bb0cc1` using the same processor and
+native compiler settings as the solve check. The 32-segment 3D septic problem uses the
+optimizer benchmark's waypoints and quadratic integrand, energy weight 0.01 and duration
+weight 0.2. Evaluations alternate between the initial vector and a copy with
+`0.03 * sin(i + 1)` added to duration coordinate i. Each number is the median of three
+runs, each using the median of nine 500-call batches. The numbers include the complete
+objective and gradient evaluation with sample recording disabled.
+
+| Highest integral derivative | 16 steps (µs) | 64 steps (µs) |
+| --- | ---: | ---: |
+| Position | 6.094 / 5.347 | 13.844 / 8.493 |
+| Velocity | 7.423 / 7.369 | 18.934 / 16.974 |
+| Acceleration | 9.001 / 9.314 | 24.944 / 24.378 |
+| Jerk | 10.123 / 10.190 | 29.378 / 27.765 |
+| Snap | 11.938 / 11.427 | 36.062 / 32.696 |
+
+The 16-step acceleration case took 3.5% longer and the jerk case took 0.7% longer in this
+run. At 64 steps, the largest reduction was 38.7% for the position-only integrand. The
+eight-node position kernel requires a position-only integral at preparation and no recording.
