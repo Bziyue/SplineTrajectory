@@ -102,11 +102,26 @@ constraints; use trajectory collision checks for nonconvex ESDF free space.
 
 ## Basis conversion
 
-For p(t) = Σ c_k t^k on a segment of duration T, normalize with u=t/T, so a_k=T^k c_k. A fixed
-matrix converts normalized power coefficients to controls. Derivative order r first replaces
-c_k by (k+r)!/k! c_(k+r) and reduces the degree by r. Subdivision composes this conversion with
-an affine local-time transform. Its transpose propagates control partials; differentiating T's
-powers gives independent duration partials. The spline adjoint then accounts for interpolation.
+For a degree-`d` piece and physical derivative order `r`, let `n = d − r`. In normalized
+time `u = t/T`, the derivative has coefficients `a`. Its Bernstein controls `b` satisfy
+
+```math
+a_j = \frac{(j+r)!}{j!} T^j c_{j+r}, \qquad
+b_i = \sum_{j=0}^{i} \frac{\binom{i}{j}}{\binom{n}{j}} a_j,
+\qquad 0 \le i \le n.
+```
+
+Subdivision composes this conversion with an affine local-time transform for each leaf.
+Let `M` stack the leaf transforms in piece order. For control partials `g_b`, the transpose
+`g_a = Mᵀ g_b` gives the independent coefficient and duration partials
+
+```math
+g_{c_{j+r}} = \frac{(j+r)!}{j!} T^j g_{a_j}, \qquad
+g_T = \frac{1}{T} \sum_{j=1}^{n} j \langle g_{a_j},a_j\rangle.
+```
+
+The [spline adjoint](architecture.md#coefficient-adjoint) accounts for interpolation.
+Any explicit dependence on leaf start times or widths contributes separately.
 
 [Detailed derivation (中文)](convex_hull_basis_zh.md)
 

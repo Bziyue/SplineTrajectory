@@ -4,6 +4,7 @@
 | --- | --- |
 | [Online API reference · English / 中文](https://bziyue.github.io/SplineTrajectory/api/?lang=en) | Signatures, data shapes, examples and interactive plots |
 | [Build and integration](building.md) | Requirements, CMake options and library integration |
+| [Architecture](architecture.md) | Header dependencies, solve stages, data ownership and adjoint equations |
 | [Trajectory](trajectory.md) | Construction, sampling, energy and adjoints |
 | [Optimizer](optimizer.md) | Objective stages, parameterization and solver callbacks |
 | [Convex hulls](convex_hull.md) | Bezier bounds, subdivision and gradients |

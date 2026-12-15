@@ -97,7 +97,8 @@ interpolation constraints. These separate methods retain their on-demand computa
 `energyCoefficientPartials()` and `energyDurationPartials()` instead treat local coefficients
 and durations as independent inputs. For a custom coefficient-space cost, accumulate both
 partials and call `spline.backward(coefficient_partials, duration_partials, output)` to obtain
-physical gradients. The adjoint reuses the construction factorization.
+physical gradients. The [adjoint equations](architecture.md#coefficient-adjoint) reuse
+the construction factorization.
 
 Overwrite forms resize a default-constructed `Spline::Gradients` automatically. For accumulation,
 use `output.setZero(spline.numSegments())`, then `energyGradientAdd(output, weight)`.

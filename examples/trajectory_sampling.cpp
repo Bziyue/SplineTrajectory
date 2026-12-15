@@ -1,6 +1,11 @@
 #include "SplineTrajectory.hpp"
-#include <iostream>
 
+#include <iostream>
+#include <vector>
+
+/** @brief Sample a quintic spline and compute its energy and all physical gradients.
+ * @return Zero on success or one when construction fails.
+ */
 int main()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -21,11 +26,11 @@ int main()
     {
         const double time = trajectory.startTime() + trajectory.duration() * i / 10.0;
         const auto state = sampler.evaluateDerivatives(time);
-        std::cout << "t=" << time << " p=" << state[0].transpose()
-                  << " v=" << state[1].transpose() << " a=" << state[2].transpose() << '\n';
+        std::cout << "t=" << time << " p=" << state[0].transpose() << " v=" << state[1].transpose()
+                  << " a=" << state[2].transpose() << '\n';
     }
-    const auto gradient = spline.energyGradient();
-    std::cout << "energy=" << spline.energy()
-              << " duration gradient=" << gradient.durations.transpose() << '\n';
+    Spline::Gradients gradient;
+    const double energy = spline.energyAndGradient(gradient);
+    std::cout << "energy=" << energy << " duration gradient=" << gradient.durations.transpose() << '\n';
     return 0;
 }

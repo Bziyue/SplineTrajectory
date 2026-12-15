@@ -33,19 +33,19 @@ costs, `integral` for pointwise state costs, and `coefficient` for polynomial or
 Both built-in weights default to zero; set `energy_weight` explicitly for smoothness. Each callback adds its partials to
 the supplied gradient; SplineOptimizer handles the interpolation and decision-variable chain.
 
-The shared [L-BFGS driver](support/OptimizationExample.hpp) prepares the optimizer, obtains
-`initialGuess()`, evaluates costs in the solver callback and rebuilds the returned vector with
-`update()`. Validate the trajectory, then save it with `copyPolynomial()` for sampling.
-Cost functions remain in the individual examples; [Penalties.hpp](support/Penalties.hpp) contains
-the shared box and derivative penalties.
+Each example prepares its optimizer before calling the shared
+[L-BFGS driver](support/OptimizationExample.hpp). The driver evaluates `initialGuess()` and
+passes the objective to L-BFGS. It checks the solver status and reevaluates the returned vector
+to verify the cost and restore the accepted polynomial in a single call.
+The [basic example](basic_optimizer.cpp) copies that curve with `copyPolynomial()` for later use.
+[Penalties.hpp](support/Penalties.hpp) contains the shared box and derivative penalties.
 
 For an ESDF map, replace `CircleDistance::query()` with the map's distance and spatial gradient
 in the same coordinate frame.
 
-The optimization examples accept `--check-gradients` to check their initial objective
-before solving. Full callback signatures are in the [optimizer reference](../docs/optimizer.md).
+The L-BFGS examples accept `--check-gradients` for an initial objective check.
+The [optimizer reference](../docs/optimizer.md) lists the callback signatures.
 
-`SplineInput` waypoints are interpolation constraints for direct spline construction. In optimization,
-default masks allow durations and interior waypoints to change. Prepare user-owned cost buffers
-before solving: the convex-hull example explicitly prepares hulls and control gradients, then
-uses fixed-topology `update(poly)` in each cost call.
+The default optimization mask allows durations and interior waypoints to change.
+The [convex-hull example](convex_hull_optimizer.cpp) prepares its three derivative workspaces
+before solving and calls `evaluateAdd()` on each workspace during evaluation.

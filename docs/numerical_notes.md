@@ -75,9 +75,10 @@ polynomial in place of the former knot residual buffer when the segment count ch
 
 The saved septic-spline case
 [`super_esdf_small_05_short_segment.candidate`](../benchmarks/planners/data/super_esdf_small_05_short_segment.candidate)
-has a shortest duration of about 0.017 s and reproduces a known gradient disagreement between
-SplineTrajectory and MINCO. Use the following command to inspect costs, coefficients and
-gradients at that candidate:
+has a shortest duration of about 0.017 s. The `planner_super_short_segment` regression
+evaluates this fixed decision vector with the frozen SUPER MINCO implementation, the direct
+spline adapter and the structured optimizer. It checks the relative cost, gradient and
+coefficient differences against limits of `1e-8`, `2e-7` and `2e-8`, respectively.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSPLINE_BUILD_BENCHMARKS=ON
@@ -88,7 +89,11 @@ cmake --build build --target benchmark_super_planner --parallel
   --candidate benchmarks/planners/data/super_esdf_small_05_short_segment.candidate --validate-only
 ```
 
-The replay reports all backends and returns nonzero when comparisons fail.
+The replay writes `checks.csv` and returns a nonzero exit code on a failed comparison.
+Gradient error uses the infinity norm of the difference divided by the larger of one
+and the reference gradient infinity norm. The fixed replay leaves `fd_relative` at zero.
+Finite differences run only on perturbed candidates in the regular planner tests.
+Agreement on this vector does not bound the error on other meshes.
 
 ## Solver results
 

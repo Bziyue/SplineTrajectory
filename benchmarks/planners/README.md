@@ -85,8 +85,8 @@ separately from post-solve diagnostics.
 
 The summary uses paired case medians and excludes negative solver codes from solve ratios.
 Cost agreement uses relative error `1e-4`; trajectory agreement uses relative duration `2e-3`
-and sampled position difference `0.02 m`. The saved short-segment `.candidate` reproduces a
-known gradient disagreement; see its [replay command](../../docs/numerical_notes.md).
+and sampled position difference `0.02 m`. The saved short-segment candidate is a
+[fixed-vector regression test](../../docs/numerical_notes.md#short-segment-stress-case).
 
 ## Source provenance
 
