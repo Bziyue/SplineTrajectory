@@ -50,3 +50,13 @@ foreach(planner gcopter super)
         set_tests_properties(planner_${planner}_equivalence PROPERTIES LABELS "benchmarks")
     endif()
 endforeach()
+
+if(BUILD_TESTING)
+    add_test(NAME planner_super_short_segment COMMAND benchmark_super_planner
+        --data ${CMAKE_CURRENT_SOURCE_DIR}/data
+        --output ${CMAKE_CURRENT_BINARY_DIR}/checks/super_short_segment
+        --case esdf_small_05
+        --candidate ${CMAKE_CURRENT_SOURCE_DIR}/data/super_esdf_small_05_short_segment.candidate
+        --validate-only)
+    set_tests_properties(planner_super_short_segment PROPERTIES LABELS "benchmarks;numerical")
+endif()

@@ -33,3 +33,15 @@ spline families, using both standard heap counters and Eigen's runtime no-malloc
 
 The API-page check also validates anchors, local assets and repository links without network access.
 Mark each complete HTML program with `pre[data-example="unique-name"]` so it is compiled and run.
+
+## Portability and numerical regression
+
+The [verification workflow](../.github/workflows/verify.yml) builds the C++17 consumers in
+Release mode with GCC and Clang on Linux x86-64 and ARM64. The default target uses each
+compiler's portable instruction set. Set `SPLINE_NATIVE_ARCH=ON` for a separate check of
+CPU-specific vectorization on a deployment machine.
+
+`test_nonuniform_gradients` checks rational reference values, solver changes and time scaling
+with nonzero endpoint derivatives. With `SPLINE_BUILD_BENCHMARKS=ON`, the
+`planner_super_short_segment` test also replays the
+[saved MINCO comparison](../docs/numerical_notes.md#short-segment-stress-case).

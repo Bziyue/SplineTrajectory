@@ -205,6 +205,88 @@ namespace
         require(select({2.0, 2.0 * h, 2.0, 2.0 * h}) == KnotSolve::Refined, "Time unit invariance");
     }
 
+    /** @brief Compare a reused physical solve with a fresh solve in a different time unit.
+     * @tparam Degree Cubic, quintic or septic interpolation degree.
+     * @param short_s Short duration relative to a one-second segment.
+     */
+    template <int Degree>
+    void checkTimeScaling(double short_s)
+    {
+        using Spline = SplineTrajectory::SplineND<1, Degree>;
+        constexpr int kSegments = 3;
+        constexpr int kRows = kSegments * Spline::kCoefficientCount;
+        Eigen::Vector4d points;
+        points << 0.0, 1.0, 1.125, 1.25;
+        SplineTrajectory::BoundaryConditions<1> boundary;
+        boundary.start.v(0) = 0.25;
+        boundary.end.v(0) = -0.5;
+        if constexpr (Degree >= 5)
+        {
+            boundary.start.a(0) = -0.75;
+            boundary.end.a(0) = 0.5;
+        }
+        if constexpr (Degree == 7)
+        {
+            boundary.start.j(0) = 1.0;
+            boundary.end.j(0) = 0.25;
+        }
+
+        // Doubling every duration divides an order-k derivative by 2^k.
+        auto scaled_boundary = boundary;
+        for (auto *endpoint : {&scaled_boundary.start, &scaled_boundary.end})
+        {
+            endpoint->v /= 2.0;
+            endpoint->a /= 4.0;
+            endpoint->j /= 8.0;
+        }
+
+        // Scale the coefficient seeds inversely to keep the same linear objective.
+        const Eigen::VectorXd seeds = Eigen::VectorXd::LinSpaced(kRows, -0.25, 0.75);
+        Eigen::VectorXd scaled_seeds = seeds;
+        for (int row = 0; row < kRows; ++row)
+        {
+            scaled_seeds(row) = std::ldexp(seeds(row), row % Spline::kCoefficientCount);
+        }
+        const Eigen::VectorXd times = Eigen::VectorXd::Constant(kSegments, 0.125);
+
+        Spline reused;
+        for (const double middle : {1.0, short_s, 1.0})
+        {
+            // Keep the first duration unchanged across transitions to catch stale prefix factors.
+            const std::vector<double> durations{1.0, middle, short_s};
+            const std::vector<double> scaled{2.0, 2.0 * middle, 2.0 * short_s};
+            Spline fresh;
+            require(reused.update(durations, points, 0.0, boundary).ok(), "Reused physical spline");
+            require(fresh.update(scaled, points, 0.0, scaled_boundary).ok(), "Fresh rescaled spline");
+            for (int row = 0; row < kRows; ++row)
+            {
+                const double value = fresh.polynomial().coefficients()(row);
+                checkScalar(std::ldexp(value, row % Spline::kCoefficientCount),
+                            reused.polynomial().coefficients()(row), "Coefficient time scaling");
+            }
+
+            const auto physical = reused.backward(seeds, times);
+            const auto rescaled = fresh.backward(scaled_seeds, 0.5 * times);
+            for (int knot = 0; knot <= kSegments; ++knot)
+            {
+                checkScalar(rescaled.waypoints(knot), physical.waypoints(knot), "Waypoint time scaling");
+            }
+            for (int segment = 0; segment < kSegments; ++segment)
+            {
+                checkScalar(2.0 * rescaled.durations(segment), physical.durations(segment),
+                            "Duration time scaling");
+            }
+            const auto checkEndpoint = [](const auto &actual, const auto &reference)
+            {
+                checkScalar(actual.v(0), 2.0 * reference.v(0), "Velocity time scaling");
+                checkScalar(actual.a(0), 4.0 * reference.a(0), "Acceleration time scaling");
+                checkScalar(actual.j(0), 8.0 * reference.j(0), "Jerk time scaling");
+            };
+            checkEndpoint(rescaled.boundary.start, physical.boundary.start);
+            checkEndpoint(rescaled.boundary.end, physical.boundary.end);
+        }
+    }
+
     /** @brief Check all three spline families against exact rational interpolation results. */
     void checkNonuniformGradients()
     {
@@ -242,6 +324,9 @@ namespace
                        Reference{1.0 / 1024, -4761412.612793971, -5099.430723128265, 4776710.9049633555,
                                  11887545.156807695, 9784113127.365025}});
 
+        checkTimeScaling<3>(1.0 / 32);
+        checkTimeScaling<5>(1.0 / 512);
+        checkTimeScaling<7>(1.0 / 64);
         checkAdjacentShortSegments<5>(1.0 / 128);
         checkAdjacentShortSegments<5>(1.0 / 512);
         checkAdjacentShortSegments<7>(1.0 / 16);
