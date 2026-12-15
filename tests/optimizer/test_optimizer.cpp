@@ -155,6 +155,70 @@ struct RecordingIntegral
     }
 };
 
+struct BlockPositionCost
+{
+    static constexpr int kDerivativeOrder = 0;
+    int calls = 0;
+    int fail_at = -1;
+
+    /** @brief Evaluate a time-dependent position penalty or reject a specific sample.
+     * @param point Quadrature coordinates in seconds.
+     * @param state Current position.
+     * @param[out] gradient Unweighted position and absolute time partials.
+     * @return Cost, or a callback failure without a supplied sample index.
+     */
+    SplineTrajectory::EvaluationResult operator()(const SplineTrajectory::IntegralPointInfo &point,
+                                                  const SplineTrajectory::IntegralState<3> &state,
+                                                  SplineTrajectory::IntegralGradient<3> &gradient)
+    {
+        ++calls;
+        if (point.step_index == fail_at)
+        {
+            return {0.0, {SplineTrajectory::ErrorCode::InvalidInput, "test rejection"}};
+        }
+        gradient.p = state.p;
+        gradient.trajectory_time = 0.2 * point.trajectory_time;
+        return {0.5 * state.p.squaredNorm() + 0.1 * point.trajectory_time * point.trajectory_time,
+                SplineTrajectory::Status::success()};
+    }
+};
+
+/** @brief Verify ordered callbacks, explicit time, tails and failure recovery across position blocks. */
+void testPositionBlocks()
+{
+    using namespace SplineTrajectory;
+    struct Objective
+    {
+        BlockPositionCost integral;
+    } objective;
+    for (int steps : {6, 7, 8, 15, 18})
+    {
+        Optimizer packed;
+        Optimizer scalar;
+        OptimizerOptions options;
+        options.integration_steps = steps;
+        require(bool(packed.prepare(makeProblem(), options, objective)), "prepare position blocks");
+        require(bool(scalar.prepare(makeProblem(), options, NoObjective{})), "prepare scalar reference");
+        const auto x = packed.initialGuess();
+        Eigen::VectorXd actual(x.size());
+        Eigen::VectorXd expected(x.size());
+        const auto reference = scalar.evaluate(x, expected, objective);
+        objective.integral.calls = 0;
+        Eigen::internal::set_is_malloc_allowed(false);
+        const auto result = packed.evaluate(x, actual, objective);
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(result && reference && objective.integral.calls == 2 * (steps + 1), "position callback count");
+        require(actual.isApprox(expected, 1e-11) && std::abs(result.cost - reference.cost) < 1e-11,
+                "position blocks must match the scalar path");
+
+        objective.integral.fail_at = steps / 2;
+        const auto rejected = packed.evaluate(x, actual, objective);
+        require(!rejected && rejected.status.index == steps / 2 && actual.isZero(), "sample failure index");
+        objective.integral.fail_at = -1;
+        require(bool(checkGradients(packed, x, objective, 1e-6, 1e-5)), "position block gradient after retry");
+    }
+}
+
 void testRecordingAndBorrowedObjective()
 {
     Optimizer optimizer;
@@ -333,6 +397,7 @@ int main()
         testOwnershipAndMovement();
         testInputAndAcceptedState();
         testRecordingAndBorrowedObjective();
+        testPositionBlocks();
         testVariableDimensionSpatialMap();
         testOneConstructionAndAdjoint();
     });
