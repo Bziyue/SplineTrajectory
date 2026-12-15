@@ -2535,6 +2535,56 @@ namespace SplineTrajectory
             }
         }
 
+        /** @brief Equilibrate a fixed-size knot block and store its LDLT factor in physical coordinates.
+         * @tparam Factor Two- or three-derivative block factor.
+         * @param[in,out] diagonal Physical diagonal block. Only the lower triangle is used.
+         * @param[in,out] previous Coupling to the preceding physical knot.
+         * @param prior Already factored preceding knot, or nullptr for the first interior knot.
+         * @param[out] factor Current physical factor, valid only on success.
+         * @return False if the scaled Schur complement has an invalid pivot.
+         * @note With S = diag(H_ii)^(-1/2), the local Schur complement becomes S H_schur S.
+         *       Undo this congruence on the factors once so every RHS uses the ordinary substitutions.
+         */
+        template <typename Factor>
+        bool factorizeEquilibrated(typename Factor::Block &diagonal, typename Factor::Block &previous,
+                                   const Factor *prior, Factor &factor)
+        {
+            constexpr int kSize = Factor::Block::RowsAtCompileTime;
+            std::array<double, kSize> roots;
+            std::array<double, kSize> scale;
+            for (int row = 0; row < kSize; ++row)
+            {
+                roots[row] = std::sqrt(diagonal(row, row));
+                scale[row] = 1.0 / roots[row];
+                for (int column = 0; column <= row; ++column)
+                {
+                    diagonal(row, column) *= scale[row] * scale[column];
+                }
+                // The preceding factor has already been returned to physical units.
+                previous.row(row) *= scale[row];
+            }
+            if (!factor.factorize(diagonal, previous, prior))
+            {
+                return false;
+            }
+
+            // L = S^-1 L_scaled S and D^-1 = S D_scaled^-1 S.
+            for (int row = 0; row < kSize; ++row)
+            {
+                factor.coupling.row(row) *= roots[row];
+            }
+            factor.l10 *= roots[1] * scale[0];
+            factor.inverse_d0 *= scale[0] * scale[0];
+            factor.inverse_d1 *= scale[1] * scale[1];
+            if constexpr (kSize == 3)
+            {
+                factor.l20 *= roots[2] * scale[0];
+                factor.l21 *= roots[2] * scale[1];
+                factor.inverse_d2 *= scale[2] * scale[2];
+            }
+            return true;
+        }
+
         /** @brief Solve an interior-knot system using the cached primal factors.
          * @tparam DerivativesPerKnot Compile-time block size of the supplied factors.
          * @param factors The N-1 interior-knot factors from construction; borrowed for this call.
@@ -3633,7 +3683,7 @@ namespace SplineTrajectory
             std::vector<Factor> factors_;
             CoefficientMatrix derivatives_;
             CoefficientMatrix adjoint_;
-            CoefficientMatrix residual_;
+            CoefficientMatrix adjoint_coefficients_;
 
             struct TimePowers
             {
@@ -3786,7 +3836,7 @@ namespace SplineTrajectory
             bool update(Data &data)
             {
                 // Invalidate the cache before modifying any of its factors.
-                const bool was_scaled = strategy_ == KnotSolve::Scaled;
+                const KnotSolve previous_strategy = strategy_;
                 const int unchanged = factors_ready_ ? matchingPrefix(data.time_segments_, time_powers_) : 0;
                 factors_ready_ = false;
                 prepareWorkspace(data);
@@ -3802,8 +3852,8 @@ namespace SplineTrajectory
                     return factors_ready_;
                 }
 
-                // A scaled solve does not refresh the LDLT prefix.
-                const int first_changed_knot = was_scaled ? 1 : std::max(1, unchanged);
+                // A strategy change invalidates the prefix, including its equilibration.
+                const int first_changed_knot = strategy_ == previous_strategy ? std::max(1, unchanged) : 1;
                 forwardSubstitute<true>(data, 1, first_changed_knot);
                 if (!forwardSubstitute<false>(data, first_changed_knot, data.num_segments_))
                 {
@@ -3813,10 +3863,11 @@ namespace SplineTrajectory
 
                 // Only a complete solve can publish reusable factors.
                 factors_ready_ = true;
-                writeCoefficients(data);
+                writeCoefficients<false>(data.num_segments_, data.spatial_points_,
+                                         data.trajectory_.coefficients_);
                 if (strategy_ == KnotSolve::Refined)
                 {
-                    refineCoefficients(data);
+                    refineCoefficients(data.num_segments_, data.trajectory_.coefficients_);
                 }
                 return true;
             }
@@ -3838,22 +3889,25 @@ namespace SplineTrajectory
                     return;
                 }
 
-                // Each right endpoint is written before becoming the next left endpoint.
-                adjoint_.template topRows<2>().setZero();
-
-                // Local map, cached linear solve, then endpoint corrections.
-                pullbackCoefficients(data, partialGradByCoeffs, grads);
-                solveAdjoint(data, grads);
-
-                // A fully clamped segment has no free knot derivatives to correct.
-                if (data.num_segments_ == 1)
-                {
-                    return;
-                }
-                accumulateAdjoint(data, grads);
+                // Each segment initializes the next knot's derivative seeds.
+                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
                 if (strategy_ == KnotSolve::Refined)
                 {
-                    refineAdjoint(data, grads);
+                    pullbackCoefficients<true>(data, partialGradByCoeffs, grads);
+                    solveAdjoint(data.num_segments_);
+
+                    // Reconstruct the full adjoint before taking endpoint differences.
+                    writeCoefficients<true>(data.num_segments_, partialGradByCoeffs, adjoint_coefficients_);
+                    refineCoefficients(data.num_segments_, adjoint_coefficients_, &partialGradByCoeffs);
+                    accumulateAdjoint<true>(data, grads);
+                    return;
+                }
+
+                pullbackCoefficients<false>(data, partialGradByCoeffs, grads);
+                if (data.num_segments_ > 1)
+                {
+                    solveAdjoint(data.num_segments_);
+                    accumulateAdjoint<false>(data, grads);
                 }
             }
 
@@ -3969,7 +4023,7 @@ namespace SplineTrajectory
             void resizeWorkspace(const Data &data)
             {
                 adjoint_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
-                residual_.resize(adjoint_.rows(), DIM);
+                adjoint_coefficients_.resize(data.num_segments_ * kCoefficientCount, DIM);
                 scaled_system_.reserve(data.num_segments_);
                 derivatives_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
                 factors_.resize(data.num_segments_ - 1);
@@ -4070,7 +4124,10 @@ namespace SplineTrajectory
                     if constexpr (!Reuse)
                     {
                         const Factor *prior = knot > 1 ? &factors_[knot - 2] : nullptr;
-                        if (!factor.factorize(diagonal, previous, prior))
+                        const bool success = strategy_ == KnotSolve::Refined
+                                                 ? factorizeEquilibrated(diagonal, previous, prior, factor)
+                                                 : factor.factorize(diagonal, previous, prior);
+                        if (!success)
                         {
                             return false;
                         }
@@ -4090,28 +4147,48 @@ namespace SplineTrajectory
                 detail::backSubstitute<kDerivativesPerKnot>(factors_, data.num_segments_, values);
             }
 
-            /** @brief Generate coefficients from endpoint residuals in physical coordinates.
-             * @param[in,out] data Exclusive input and destination for ascending-power rows.
-             * @note Each row contains contiguous spatial coordinates, so the short expressions
-             *       can use Eigen packets without changing the per-order mathematical formula.
+            /** @brief Interpolate physical coefficients from primal or adjoint knot derivatives.
+             * @tparam Dual Use coefficient partials as derivative jumps for the adjoint polynomial.
+             * @param segments Number of prepared pieces.
+             * @param input Physical waypoints for the primal or ascending coefficient partials for the adjoint.
+             * @param[out] coefficients Pre-sized piece-major coefficients in local seconds.
              */
-            void writeCoefficients(Data &data)
+            template <bool Dual>
+            void writeCoefficients(int segments, const CoefficientMatrix &input,
+                                   CoefficientMatrix &coefficients) const
             {
-                for (int segment = 0; segment < data.num_segments_; ++segment)
+                const auto &knots = Dual ? adjoint_ : derivatives_;
+                for (int segment = 0; segment < segments; ++segment)
                 {
                     const auto &powers = time_powers_[segment];
                     const int coefficient_row = segment * kCoefficientCount;
                     const int left_row = segment * kDerivativesPerKnot;
                     const int right_row = left_row + kDerivativesPerKnot;
-                    const RowVector position = data.spatial_points_.row(segment);
-                    const RowVector velocity = derivatives_.row(left_row);
-                    const RowVector acceleration = derivatives_.row(left_row + 1);
-                    const RowVector end_velocity = derivatives_.row(right_row);
-                    const RowVector end_acceleration = derivatives_.row(right_row + 1);
+                    RowVector position;
+                    RowVector velocity = knots.row(left_row);
+                    RowVector acceleration = knots.row(left_row + 1);
+                    const RowVector end_velocity = knots.row(right_row);
+                    const RowVector end_acceleration = knots.row(right_row + 1);
+
+                    RowVector displacement;
+                    if constexpr (Dual)
+                    {
+                        // The adjoint ends at zero position. Its left derivatives jump by
+                        // (-1)^(k+1) * g[k] / k! in derivative order Degree - k.
+                        position = (1.0 / 120.0) * input.row(coefficient_row + 5);
+                        velocity -= (1.0 / 24.0) * input.row(coefficient_row + 4);
+                        acceleration += (1.0 / 6.0) * input.row(coefficient_row + 3);
+                        displacement = -position;
+                    }
+                    else
+                    {
+                        position = input.row(segment);
+                        displacement = input.row(segment + 1) - position;
+                    }
+
                     const RowVector quadratic = 0.5 * acceleration;
 
                     // Match the right endpoint after subtracting the left-end Taylor polynomial.
-                    const RowVector displacement = data.spatial_points_.row(segment + 1) - position;
                     const RowVector position_residual =
                         displacement - powers.h * velocity - (powers.h * powers.h) * quadratic;
                     const RowVector velocity_residual = end_velocity - velocity - powers.h * acceleration;
@@ -4127,23 +4204,22 @@ namespace SplineTrajectory
                                               (0.5 * powers.h3_inv) * acceleration_residual;
 
                     // Publish together, after all source rows and duration powers have been read.
-                    data.trajectory_.coefficients_.row(coefficient_row) = position;
-                    data.trajectory_.coefficients_.row(coefficient_row + 1) = velocity;
-                    data.trajectory_.coefficients_.row(coefficient_row + 2) = quadratic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 3) = cubic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 4) = quartic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 5) = quintic;
+                    coefficients.row(coefficient_row) = position;
+                    coefficients.row(coefficient_row + 1) = velocity;
+                    coefficients.row(coefficient_row + 2) = quadratic;
+                    coefficients.row(coefficient_row + 3) = cubic;
+                    coefficients.row(coefficient_row + 4) = quartic;
+                    coefficients.row(coefficient_row + 5) = quintic;
                 }
             }
 
-            /** @brief Differentiate each segment's explicit Hermite map at fixed knot derivatives.
-             * @param data Physical spline data borrowed for this call.
-             * @param coefficient_partials Piece-major physical coefficient partials, valid for this call.
-             * @param[in,out] gradient Receives direct point/time partials; adjoint_ receives derivative seeds.
-             * @note At fixed endpoints the coefficient response cancels the drift of each derivative.
-             *       On disparate durations, contract the coefficient scaling terms directly.
-             *       The endpoint identity would multiply a poorly resolved position partial by velocity.
+            /** @brief Map coefficient partials to knot seeds with the transpose Hermite map.
+             * @tparam Dual Defer endpoint forces to the reconstructed adjoint polynomial.
+             * @param data Physical spline corresponding to the cached factors.
+             * @param coefficient_partials Ascending physical coefficient partials.
+             * @param[in,out] gradient Receives the direct contributions to the physical gradients.
              */
+            template <bool Dual>
             void pullbackCoefficients(const Data &data, const CoefficientMatrix &coefficient_partials,
                                       Gradients &gradient)
             {
@@ -4154,10 +4230,6 @@ namespace SplineTrajectory
                     const int left_row = segment * kDerivativesPerKnot;
                     const int right_row = left_row + kDerivativesPerKnot;
 
-                    // Use the knot states already obtained by the forward solve.
-                    const RowVector right_velocity = derivatives_.row(right_row);
-                    const RowVector right_acceleration = derivatives_.row(right_row + 1);
-
                     // Apply the same Hermite map across coordinates, sharing the time multipliers.
                     const RowVector g3 = coefficient_partials.row(coefficient_row + 3);
                     const RowVector g4 = coefficient_partials.row(coefficient_row + 4);
@@ -4166,70 +4238,66 @@ namespace SplineTrajectory
                         (-6.0 * powers.h2_inv) * g3 + (8.0 * powers.h3_inv) * g4 - (3.0 * powers.h4_inv) * g5;
                     const RowVector grad_a_left =
                         (-1.5 * powers.h_inv) * g3 + (1.5 * powers.h2_inv) * g4 - (0.5 * powers.h3_inv) * g5;
-                    const RowVector point_partial =
-                        (10.0 * powers.h3_inv) * g3 - (15.0 * powers.h4_inv) * g4 + (6.0 * powers.h5_inv) * g5;
                     const RowVector grad_v_right =
                         (-4.0 * powers.h2_inv) * g3 + (7.0 * powers.h3_inv) * g4 - (3.0 * powers.h4_inv) * g5;
                     const RowVector grad_a_right =
                         (0.5 * powers.h_inv) * g3 - powers.h2_inv * g4 + (0.5 * powers.h3_inv) * g5;
 
-                    gradient.addWaypoint(segment, coefficient_partials.row(coefficient_row) - point_partial);
-                    gradient.waypoints.row(segment + 1) = point_partial;
                     adjoint_.row(left_row) += grad_v_left + coefficient_partials.row(coefficient_row + 1);
                     adjoint_.row(right_row) = grad_v_right;
                     adjoint_.row(left_row + 1) +=
                         grad_a_left + 0.5 * coefficient_partials.row(coefficient_row + 2);
                     adjoint_.row(right_row + 1) = grad_a_right;
 
-                    if (strategy_ == KnotSolve::Refined)
+                    if constexpr (Dual)
                     {
-                        // Homogeneity weights coefficient k by -k and derivative r by r.
-                        const RowVector left_velocity = derivatives_.row(left_row);
-                        const RowVector left_acceleration = derivatives_.row(left_row + 1);
-                        RowVector time_partials =
-                            -3.0 * g3.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 3)) -
-                            4.0 * g4.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 4)) -
-                            5.0 * g5.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 5));
-                        time_partials += grad_v_left.cwiseProduct(left_velocity) +
-                                         grad_v_right.cwiseProduct(right_velocity) +
-                                         2.0 * grad_a_left.cwiseProduct(left_acceleration) +
-                                         2.0 * grad_a_right.cwiseProduct(right_acceleration);
-                        gradient.durations(segment) += powers.h_inv * time_partials.sum();
+                        gradient.waypoints.row(segment) = coefficient_partials.row(coefficient_row);
+                        continue;
                     }
-                    else
-                    {
-                        // At a fixed endpoint state, the coefficient response cancels the time drift.
-                        const RowVector right_jerk =
-                            data.trajectory_.template rightKnotDerivative<kMinDerivativeOrder>(segment,
-                                                                                               powers.h);
-                        const RowVector time_partials = point_partial.cwiseProduct(right_velocity) +
-                                                        grad_v_right.cwiseProduct(right_acceleration) +
-                                                        grad_a_right.cwiseProduct(right_jerk);
-                        gradient.durations(segment) -= time_partials.sum();
-                    }
+
+                    // Use the knot states already obtained by the forward solve.
+                    const RowVector right_velocity = derivatives_.row(right_row);
+                    const RowVector right_acceleration = derivatives_.row(right_row + 1);
+
+                    const RowVector point_partial =
+                        (10.0 * powers.h3_inv) * g3 - (15.0 * powers.h4_inv) * g4 + (6.0 * powers.h5_inv) * g5;
+                    gradient.addWaypoint(segment, coefficient_partials.row(coefficient_row) - point_partial);
+                    gradient.waypoints.row(segment + 1) = point_partial;
+
+                    // At a fixed endpoint state, the coefficient response cancels the time drift.
+                    const RowVector right_jerk =
+                        data.trajectory_.template rightKnotDerivative<kMinDerivativeOrder>(segment, powers.h);
+                    const RowVector time_partials = point_partial.cwiseProduct(right_velocity) +
+                                                    grad_v_right.cwiseProduct(right_acceleration) +
+                                                    grad_a_right.cwiseProduct(right_jerk);
+                    gradient.durations(segment) -= time_partials.sum();
+                }
+
+                if constexpr (Dual)
+                {
+                    // The high-order adjoint derivatives carry all other boundary forces.
+                    gradient.waypoints.row(data.num_segments_).setZero();
+                    gradient.boundary.start.v = coefficient_partials.row(1).transpose();
+                    gradient.boundary.start.a = 0.5 * coefficient_partials.row(2).transpose();
+                }
+                else
+                {
+                    const int end_row = data.num_segments_ * kDerivativesPerKnot;
+                    gradient.boundary.start.v = adjoint_.row(0).transpose();
+                    gradient.boundary.end.v = adjoint_.row(end_row).transpose();
+                    gradient.boundary.start.a = adjoint_.row(1).transpose();
+                    gradient.boundary.end.a = adjoint_.row(end_row + 1).transpose();
                 }
             }
 
-            /** @brief Preserve clamped boundary seeds and solve for free knot adjoints.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] gradient Receives direct boundary derivative gradients.
-             * @note Symmetry lets the primal factors solve A^T lambda = seed.
+            /** @brief Solve for free knot adjoints with zero clamped corrections.
+             * @param segments Number of pieces in the cached factorization.
              */
-            void solveAdjoint(const Data &data, Gradients &gradient)
+            void solveAdjoint(int segments)
             {
-                const int end_row = data.num_segments_ * kDerivativesPerKnot;
-                gradient.boundary.start.v = adjoint_.row(0).transpose();
-                gradient.boundary.end.v = adjoint_.row(end_row).transpose();
-                gradient.boundary.start.a = adjoint_.row(1).transpose();
-                gradient.boundary.end.a = adjoint_.row(end_row + 1).transpose();
-                adjoint_.template topRows<2>().setZero();
-                adjoint_.template bottomRows<2>().setZero();
-
-                if (strategy_ == KnotSolve::Refined)
-                {
-                    residual_ = adjoint_;
-                }
-                detail::solveWithFactors<kDerivativesPerKnot>(factors_, data.num_segments_, adjoint_);
+                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
+                adjoint_.template bottomRows<kDerivativesPerKnot>().setZero();
+                detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
             }
 
             /** @brief Upper half of the local power series determined by both endpoint states. */
@@ -4283,53 +4351,44 @@ namespace SplineTrajectory
                 residual.row(row + 1) += delta3 - duration_s * (24.0 * left.c4 + (0.5 * duration_s) * fifth);
             }
 
-            /** @brief Solve for the remaining adjoint residual and accumulate its effect separately.
-             * @param data Unchanged physical inputs and polynomial.
-             * @param[in,out] gradient Physical gradients including the initial adjoint contribution.
-             * @note The symmetric knot system reuses the primal factors with zero endpoint adjoints.
+            /** @brief Read the high coefficients used in the knot continuity equations.
+             * @param coefficients Physical coefficients of the primal or adjoint polynomial.
+             * @param segment Zero-based piece index.
+             * @return Local powers from the energy derivative order through the degree.
              */
-            void refineAdjoint(const Data &data, Gradients &gradient)
+            static HighCoefficients highAt(const CoefficientMatrix &coefficients, int segment)
             {
-                for (int pass = 0; pass < kCorrectionPasses; ++pass)
-                {
-                    auto left = zeroPositionHermite(0);
-                    for (int knot = 1; knot < data.num_segments_; ++knot)
-                    {
-                        const auto right = zeroPositionHermite(knot);
-                        addContinuityResidual(knot, left, right, residual_);
-                        left = right;
-                    }
-
-                    // The residual becomes the right-hand side for the next pass.
-                    adjoint_ = residual_;
-                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, data.num_segments_, adjoint_);
-                    accumulateAdjoint(data, gradient);
-                }
+                const int base = segment * kCoefficientCount;
+                return {coefficients.row(base + 3), coefficients.row(base + 4), coefficients.row(base + 5)};
             }
 
-            /** @brief Add zero-position corrections directly to coefficients to avoid repeating cancellation.
-             * @param[in,out] data Unpublished spline. Corrections preserve waypoint and clamped boundary constraints.
+            /** @brief Correct the derivative jumps while preserving both endpoint states of the full spline.
+             * @param segments Number of prepared pieces.
+             * @param[in,out] coefficients Primal or adjoint polynomial to refine in place.
+             * @param seeds Optional coefficient partials prescribing adjoint jumps. Primal jumps are zero.
+             * @note The adjoint workspace holds one correction at a time. Only the polynomial accumulates them.
              */
-            void refineCoefficients(Data &data)
+            void refineCoefficients(int segments, CoefficientMatrix &coefficients,
+                                    const CoefficientMatrix *seeds = nullptr)
             {
-                auto &coefficients = data.trajectory_.coefficients_;
-                const auto highAt = [&](int segment) -> HighCoefficients
-                {
-                    const int base = segment * kCoefficientCount;
-                    return {coefficients.row(base + 3), coefficients.row(base + 4), coefficients.row(base + 5)};
-                };
-
                 for (int pass = 0; pass < kCorrectionPasses; ++pass)
                 {
                     adjoint_.setZero();
-                    for (int knot = 1; knot < data.num_segments_; ++knot)
+                    for (int knot = 1; knot < segments; ++knot)
                     {
-                        addContinuityResidual(knot, highAt(knot - 1), highAt(knot), adjoint_);
+                        if (seeds != nullptr)
+                        {
+                            const int row = knot * kDerivativesPerKnot;
+                            const int base = knot * kCoefficientCount;
+                            adjoint_.row(row) = seeds->row(base + 1);
+                            adjoint_.row(row + 1) = 0.5 * seeds->row(base + 2);
+                        }
+                        addContinuityResidual(knot, highAt(coefficients, knot - 1), highAt(coefficients, knot),
+                                              adjoint_);
                     }
-                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, data.num_segments_, adjoint_);
-                    // Keep the node states used by the pullback consistent with the published polynomial.
-                    derivatives_ += adjoint_;
-                    for (int segment = 0; segment < data.num_segments_; ++segment)
+                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
+
+                    for (int segment = 0; segment < segments; ++segment)
                     {
                         const auto high = zeroPositionHermite(segment);
                         const int base = segment * kCoefficientCount;
@@ -4343,25 +4402,36 @@ namespace SplineTrajectory
                 }
             }
 
-            /** @brief Add the interpolation constraint's contribution using endpoint identities.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] gradient Physical point, time and clamped-boundary gradients.
-             * @note The adjoint polynomial has zero positions and knot derivatives from adjoint_.
-             *       Integration by parts gives point/boundary forces; the polarized Hamiltonian
-             *       gives time corrections without constructing dA/dT or differentiating the solver.
+            /** @brief Contract the adjoint polynomial with the physical endpoint variations.
+             * @tparam Dual Use the refined polynomial with prescribed jumps, including the local Hermite terms.
+             * @param data Physical spline satisfying the interpolation conditions.
+             * @param[in,out] gradient Receives point, duration and clamped derivative contributions.
+             * @note The bilinear endpoint form is constant along a piece. Contracting at the left
+             *       endpoint avoids translating the primal and adjoint polynomials to the right.
              */
+            template <bool Dual>
             void accumulateAdjoint(const Data &data, Gradients &gradient) const
             {
                 for (int segment = 0; segment < data.num_segments_; ++segment)
                 {
                     const auto &powers = time_powers_[segment];
                     const int coefficient_row = segment * kCoefficientCount;
-                    const int left_row = segment * kDerivativesPerKnot;
-
-                    // Map knot adjoints to a polynomial with zero endpoint positions.
-                    const RowVector adjoint_v_left = adjoint_.row(left_row);
-                    const RowVector adjoint_a_left = adjoint_.row(left_row + 1);
-                    const auto high = zeroPositionHermite(segment);
+                    HighCoefficients high;
+                    RowVector adjoint_v_left;
+                    RowVector adjoint_a_left;
+                    if constexpr (Dual)
+                    {
+                        high = highAt(adjoint_coefficients_, segment);
+                        adjoint_v_left = adjoint_coefficients_.row(coefficient_row + 1);
+                        adjoint_a_left = 2.0 * adjoint_coefficients_.row(coefficient_row + 2);
+                    }
+                    else
+                    {
+                        high = zeroPositionHermite(segment);
+                        const int left_row = segment * kDerivativesPerKnot;
+                        adjoint_v_left = adjoint_.row(left_row);
+                        adjoint_a_left = adjoint_.row(left_row + 1);
+                    }
 
                     // Endpoint forces use physical derivatives of the adjoint polynomial.
                     const RowVector adjoint_jerk = 6.0 * high.c3;
@@ -4433,7 +4503,7 @@ namespace SplineTrajectory
             std::vector<Factor> factors_;
             CoefficientMatrix derivatives_;
             CoefficientMatrix adjoint_;
-            CoefficientMatrix residual_;
+            CoefficientMatrix adjoint_coefficients_;
 
             struct TimePowers
             {
@@ -4606,7 +4676,7 @@ namespace SplineTrajectory
             bool update(Data &data)
             {
                 // Invalidate the cache before modifying any of its factors.
-                const bool was_scaled = strategy_ == KnotSolve::Scaled;
+                const KnotSolve previous_strategy = strategy_;
                 const int unchanged = factors_ready_ ? matchingPrefix(data.time_segments_, time_powers_) : 0;
                 factors_ready_ = false;
                 prepareWorkspace(data);
@@ -4622,8 +4692,8 @@ namespace SplineTrajectory
                     return factors_ready_;
                 }
 
-                // A scaled solve does not refresh the LDLT prefix.
-                const int first_changed_knot = was_scaled ? 1 : std::max(1, unchanged);
+                // A strategy change invalidates the prefix, including its equilibration.
+                const int first_changed_knot = strategy_ == previous_strategy ? std::max(1, unchanged) : 1;
                 forwardSubstitute<true>(data, 1, first_changed_knot);
                 if (!forwardSubstitute<false>(data, first_changed_knot, data.num_segments_))
                 {
@@ -4633,10 +4703,11 @@ namespace SplineTrajectory
 
                 // Only a complete solve can publish reusable factors.
                 factors_ready_ = true;
-                writeCoefficients(data);
+                writeCoefficients<false>(data.num_segments_, data.spatial_points_,
+                                         data.trajectory_.coefficients_);
                 if (strategy_ == KnotSolve::Refined)
                 {
-                    refineCoefficients(data);
+                    refineCoefficients(data.num_segments_, data.trajectory_.coefficients_);
                 }
                 return true;
             }
@@ -4658,22 +4729,25 @@ namespace SplineTrajectory
                     return;
                 }
 
-                // Each right endpoint is written before becoming the next left endpoint.
-                adjoint_.template topRows<3>().setZero();
-
-                // Local map, cached linear solve, then endpoint corrections.
-                pullbackCoefficients(data, partialGradByCoeffs, grads);
-                solveAdjoint(data, grads);
-
-                // A fully clamped segment has no free knot derivatives to correct.
-                if (data.num_segments_ == 1)
-                {
-                    return;
-                }
-                accumulateAdjoint(data, grads);
+                // Each segment initializes the next knot's derivative seeds.
+                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
                 if (strategy_ == KnotSolve::Refined)
                 {
-                    refineAdjoint(data, grads);
+                    pullbackCoefficients<true>(data, partialGradByCoeffs, grads);
+                    solveAdjoint(data.num_segments_);
+
+                    // Reconstruct the full adjoint before taking endpoint differences.
+                    writeCoefficients<true>(data.num_segments_, partialGradByCoeffs, adjoint_coefficients_);
+                    refineCoefficients(data.num_segments_, adjoint_coefficients_, &partialGradByCoeffs);
+                    accumulateAdjoint<true>(data, grads);
+                    return;
+                }
+
+                pullbackCoefficients<false>(data, partialGradByCoeffs, grads);
+                if (data.num_segments_ > 1)
+                {
+                    solveAdjoint(data.num_segments_);
+                    accumulateAdjoint<false>(data, grads);
                 }
             }
 
@@ -4797,7 +4871,7 @@ namespace SplineTrajectory
             void resizeWorkspace(const Data &data)
             {
                 adjoint_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
-                residual_.resize(adjoint_.rows(), DIM);
+                adjoint_coefficients_.resize(data.num_segments_ * kCoefficientCount, DIM);
                 scaled_system_.reserve(data.num_segments_);
                 derivatives_.resize((data.num_segments_ + 1) * kDerivativesPerKnot, DIM);
                 factors_.resize(data.num_segments_ - 1);
@@ -4919,7 +4993,10 @@ namespace SplineTrajectory
                     if constexpr (!Reuse)
                     {
                         const Factor *prior = knot > 1 ? &factors_[knot - 2] : nullptr;
-                        if (!factor.factorize(diagonal, previous, prior))
+                        const bool success = strategy_ == KnotSolve::Refined
+                                                 ? factorizeEquilibrated(diagonal, previous, prior, factor)
+                                                 : factor.factorize(diagonal, previous, prior);
+                        if (!success)
                         {
                             return false;
                         }
@@ -4939,35 +5016,55 @@ namespace SplineTrajectory
                 detail::backSubstitute<kDerivativesPerKnot>(factors_, data.num_segments_, values);
             }
 
-            /** @brief Generate physical-time coefficients from normalized endpoint residuals.
-             * @param[in,out] data Exclusive input and destination for ascending-power rows.
-             * @note Each row contains contiguous spatial coordinates. The four residuals
-             *       remove the left-end Taylor polynomial on the unit interval before the
-             *       coefficients are converted back to physical time.
+            /** @brief Interpolate physical coefficients from primal or adjoint knot derivatives.
+             * @tparam Dual Use coefficient partials as derivative jumps for the adjoint polynomial.
+             * @param segments Number of prepared pieces.
+             * @param input Physical waypoints for the primal or ascending coefficient partials for the adjoint.
+             * @param[out] coefficients Pre-sized piece-major coefficients in local seconds.
              */
-            void writeCoefficients(Data &data)
+            template <bool Dual>
+            void writeCoefficients(int segments, const CoefficientMatrix &input,
+                                   CoefficientMatrix &coefficients) const
             {
-                for (int segment = 0; segment < data.num_segments_; ++segment)
+                const auto &knots = Dual ? adjoint_ : derivatives_;
+                for (int segment = 0; segment < segments; ++segment)
                 {
                     const auto &powers = time_powers_[segment];
                     const int coefficient_row = segment * kCoefficientCount;
                     const int left_row = segment * kDerivativesPerKnot;
                     const int right_row = left_row + kDerivativesPerKnot;
-                    const RowVector position = data.spatial_points_.row(segment);
+                    RowVector position;
 
-                    const RowVector velocity = derivatives_.row(left_row);
-                    const RowVector acceleration = derivatives_.row(left_row + 1);
-                    const RowVector jerk = derivatives_.row(left_row + 2);
-                    const RowVector end_velocity = derivatives_.row(right_row);
-                    const RowVector end_acceleration = derivatives_.row(right_row + 1);
-                    const RowVector end_jerk = derivatives_.row(right_row + 2);
+                    RowVector velocity = knots.row(left_row);
+                    RowVector acceleration = knots.row(left_row + 1);
+                    RowVector jerk = knots.row(left_row + 2);
+                    const RowVector end_velocity = knots.row(right_row);
+                    const RowVector end_acceleration = knots.row(right_row + 1);
+                    const RowVector end_jerk = knots.row(right_row + 2);
+
+                    RowVector displacement;
+                    if constexpr (Dual)
+                    {
+                        // The adjoint ends at zero position. Its left derivatives jump by
+                        // (-1)^k * g[k] / k! in derivative order Degree - k.
+                        position = (-1.0 / 5040.0) * input.row(coefficient_row + 7);
+                        velocity += (1.0 / 720.0) * input.row(coefficient_row + 6);
+                        acceleration -= (1.0 / 120.0) * input.row(coefficient_row + 5);
+                        jerk += (1.0 / 24.0) * input.row(coefficient_row + 4);
+                        displacement = -position;
+                    }
+                    else
+                    {
+                        position = input.row(segment);
+                        displacement = input.row(segment + 1) - position;
+                    }
+
                     const RowVector quadratic = 0.5 * acceleration;
                     const RowVector cubic = (1.0 / 6.0) * jerk;
                     const double duration2 = powers.h * powers.h;
                     const double duration3 = duration2 * powers.h;
 
                     // Scale endpoint residuals to the unit interval; shared powers stay outside the map.
-                    const RowVector displacement = data.spatial_points_.row(segment + 1) - position;
                     const RowVector scaled_acceleration = duration2 * acceleration;
                     const RowVector scaled_jerk = duration3 * jerk;
                     const RowVector position_residual = displacement - powers.h * velocity -
@@ -4993,25 +5090,24 @@ namespace SplineTrajectory
                                              powers.h7_inv;
 
                     // Publish together, after all source rows and duration powers have been read.
-                    data.trajectory_.coefficients_.row(coefficient_row) = position;
-                    data.trajectory_.coefficients_.row(coefficient_row + 1) = velocity;
-                    data.trajectory_.coefficients_.row(coefficient_row + 2) = quadratic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 3) = cubic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 4) = quartic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 5) = quintic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 6) = sextic;
-                    data.trajectory_.coefficients_.row(coefficient_row + 7) = septic;
+                    coefficients.row(coefficient_row) = position;
+                    coefficients.row(coefficient_row + 1) = velocity;
+                    coefficients.row(coefficient_row + 2) = quadratic;
+                    coefficients.row(coefficient_row + 3) = cubic;
+                    coefficients.row(coefficient_row + 4) = quartic;
+                    coefficients.row(coefficient_row + 5) = quintic;
+                    coefficients.row(coefficient_row + 6) = sextic;
+                    coefficients.row(coefficient_row + 7) = septic;
                 }
             }
 
-            /** @brief Differentiate each segment's explicit Hermite map at fixed knot derivatives.
-             * @param data Physical spline data borrowed for this call.
-             * @param coefficient_partials Piece-major physical coefficient partials, valid for this call.
-             * @param[in,out] gradient Receives direct point/time partials; adjoint_ receives derivative seeds.
-             * @note At fixed endpoints the coefficient response cancels the drift of each derivative.
-             *       On disparate durations, contract the coefficient scaling terms directly.
-             *       The endpoint identity would multiply a poorly resolved position partial by velocity.
+            /** @brief Map coefficient partials to knot seeds with the transpose Hermite map.
+             * @tparam Dual Defer endpoint forces to the reconstructed adjoint polynomial.
+             * @param data Physical spline corresponding to the cached factors.
+             * @param coefficient_partials Ascending physical coefficient partials.
+             * @param[in,out] gradient Receives the direct contributions to the physical gradients.
              */
+            template <bool Dual>
             void pullbackCoefficients(const Data &data, const CoefficientMatrix &coefficient_partials,
                                       Gradients &gradient)
             {
@@ -5021,11 +5117,6 @@ namespace SplineTrajectory
                     const int coefficient_row = segment * kCoefficientCount;
                     const int left_row = segment * kDerivativesPerKnot;
                     const int right_row = left_row + kDerivativesPerKnot;
-
-                    // Use the knot states already obtained by the forward solve.
-                    const auto right_velocity = derivatives_.row(right_row);
-                    const auto right_acceleration = derivatives_.row(right_row + 1);
-                    const auto right_jerk = derivatives_.row(right_row + 2);
 
                     // Apply the same Hermite map across coordinates, sharing the time multipliers.
                     const RowVector g4 = coefficient_partials.row(coefficient_row + 4);
@@ -5039,8 +5130,6 @@ namespace SplineTrajectory
                     const RowVector grad_j_left = (-(2.0 / 3.0) * powers.h_inv) * g4 + powers.h2_inv * g5 -
                                                   ((2.0 / 3.0) * powers.h3_inv) * g6 +
                                                   ((1.0 / 6.0) * powers.h4_inv) * g7;
-                    const RowVector point_partial = (35.0 * powers.h4_inv) * g4 - (84.0 * powers.h5_inv) * g5 +
-                                                    (70.0 * powers.h6_inv) * g6 - (20.0 * powers.h7_inv) * g7;
                     const RowVector grad_v_right = (-15.0 * powers.h3_inv) * g4 + (39.0 * powers.h4_inv) * g5 -
                                                    (34.0 * powers.h5_inv) * g6 + (10.0 * powers.h6_inv) * g7;
                     const RowVector grad_a_right = (2.5 * powers.h2_inv) * g4 - (7.0 * powers.h3_inv) * g5 +
@@ -5049,8 +5138,6 @@ namespace SplineTrajectory
                                                    (0.5 * powers.h2_inv) * g5 - (0.5 * powers.h3_inv) * g6 +
                                                    ((1.0 / 6.0) * powers.h4_inv) * g7;
 
-                    gradient.addWaypoint(segment, coefficient_partials.row(coefficient_row) - point_partial);
-                    gradient.waypoints.row(segment + 1) = point_partial;
                     adjoint_.row(left_row) += grad_v_left + coefficient_partials.row(coefficient_row + 1);
                     adjoint_.row(right_row) = grad_v_right;
                     adjoint_.row(left_row + 1) +=
@@ -5060,62 +5147,60 @@ namespace SplineTrajectory
                         grad_j_left + (1.0 / 6.0) * coefficient_partials.row(coefficient_row + 3);
                     adjoint_.row(right_row + 2) = grad_j_right;
 
-                    if (strategy_ == KnotSolve::Refined)
+                    if constexpr (Dual)
                     {
-                        // Homogeneity weights coefficient k by -k and derivative r by r.
-                        const auto left_velocity = derivatives_.row(left_row);
-                        const auto left_acceleration = derivatives_.row(left_row + 1);
-                        const auto left_jerk = derivatives_.row(left_row + 2);
-                        RowVector time_partials =
-                            -4.0 * g4.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 4)) -
-                            5.0 * g5.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 5)) -
-                            6.0 * g6.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 6)) -
-                            7.0 * g7.cwiseProduct(data.trajectory_.coefficients_.row(coefficient_row + 7));
-                        time_partials += grad_v_left.cwiseProduct(left_velocity) +
-                                         grad_v_right.cwiseProduct(right_velocity) +
-                                         2.0 * grad_a_left.cwiseProduct(left_acceleration) +
-                                         2.0 * grad_a_right.cwiseProduct(right_acceleration) +
-                                         3.0 * grad_j_left.cwiseProduct(left_jerk) +
-                                         3.0 * grad_j_right.cwiseProduct(right_jerk);
-                        gradient.durations(segment) += powers.h_inv * time_partials.sum();
+                        gradient.waypoints.row(segment) = coefficient_partials.row(coefficient_row);
+                        continue;
                     }
-                    else
-                    {
-                        // At a fixed endpoint state, the coefficient response cancels the time drift.
-                        const RowVector right_snap =
-                            data.trajectory_.template rightKnotDerivative<kMinDerivativeOrder>(segment,
-                                                                                               powers.h);
-                        const RowVector time_partials = point_partial.cwiseProduct(right_velocity) +
-                                                        grad_v_right.cwiseProduct(right_acceleration) +
-                                                        grad_a_right.cwiseProduct(right_jerk) +
-                                                        grad_j_right.cwiseProduct(right_snap);
-                        gradient.durations(segment) -= time_partials.sum();
-                    }
+
+                    // Use the knot states already obtained by the forward solve.
+                    const auto right_velocity = derivatives_.row(right_row);
+                    const auto right_acceleration = derivatives_.row(right_row + 1);
+                    const auto right_jerk = derivatives_.row(right_row + 2);
+
+                    const RowVector point_partial = (35.0 * powers.h4_inv) * g4 - (84.0 * powers.h5_inv) * g5 +
+                                                    (70.0 * powers.h6_inv) * g6 - (20.0 * powers.h7_inv) * g7;
+                    gradient.addWaypoint(segment, coefficient_partials.row(coefficient_row) - point_partial);
+                    gradient.waypoints.row(segment + 1) = point_partial;
+
+                    // At a fixed endpoint state, the coefficient response cancels the time drift.
+                    const RowVector right_snap =
+                        data.trajectory_.template rightKnotDerivative<kMinDerivativeOrder>(segment, powers.h);
+                    const RowVector time_partials = point_partial.cwiseProduct(right_velocity) +
+                                                    grad_v_right.cwiseProduct(right_acceleration) +
+                                                    grad_a_right.cwiseProduct(right_jerk) +
+                                                    grad_j_right.cwiseProduct(right_snap);
+                    gradient.durations(segment) -= time_partials.sum();
+                }
+
+                if constexpr (Dual)
+                {
+                    // The high-order adjoint derivatives carry all other boundary forces.
+                    gradient.waypoints.row(data.num_segments_).setZero();
+                    gradient.boundary.start.v = coefficient_partials.row(1).transpose();
+                    gradient.boundary.start.a = 0.5 * coefficient_partials.row(2).transpose();
+                    gradient.boundary.start.j = (1.0 / 6.0) * coefficient_partials.row(3).transpose();
+                }
+                else
+                {
+                    const int end_row = data.num_segments_ * kDerivativesPerKnot;
+                    gradient.boundary.start.v = adjoint_.row(0).transpose();
+                    gradient.boundary.end.v = adjoint_.row(end_row).transpose();
+                    gradient.boundary.start.a = adjoint_.row(1).transpose();
+                    gradient.boundary.end.a = adjoint_.row(end_row + 1).transpose();
+                    gradient.boundary.start.j = adjoint_.row(2).transpose();
+                    gradient.boundary.end.j = adjoint_.row(end_row + 2).transpose();
                 }
             }
 
-            /** @brief Preserve clamped boundary seeds and solve for free knot adjoints.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] gradient Receives direct boundary derivative gradients.
-             * @note Symmetry lets the primal factors solve A^T lambda = seed.
+            /** @brief Solve for free knot adjoints with zero clamped corrections.
+             * @param segments Number of pieces in the cached factorization.
              */
-            void solveAdjoint(const Data &data, Gradients &gradient)
+            void solveAdjoint(int segments)
             {
-                const int end_row = data.num_segments_ * kDerivativesPerKnot;
-                gradient.boundary.start.v = adjoint_.row(0).transpose();
-                gradient.boundary.end.v = adjoint_.row(end_row).transpose();
-                gradient.boundary.start.a = adjoint_.row(1).transpose();
-                gradient.boundary.end.a = adjoint_.row(end_row + 1).transpose();
-                gradient.boundary.start.j = adjoint_.row(2).transpose();
-                gradient.boundary.end.j = adjoint_.row(end_row + 2).transpose();
-                adjoint_.template topRows<3>().setZero();
-                adjoint_.template bottomRows<3>().setZero();
-
-                if (strategy_ == KnotSolve::Refined)
-                {
-                    residual_ = adjoint_;
-                }
-                detail::solveWithFactors<kDerivativesPerKnot>(factors_, data.num_segments_, adjoint_);
+                adjoint_.template topRows<kDerivativesPerKnot>().setZero();
+                adjoint_.template bottomRows<kDerivativesPerKnot>().setZero();
+                detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
             }
 
             /** @brief Upper half of the local power series determined by both endpoint states. */
@@ -5186,54 +5271,46 @@ namespace SplineTrajectory
                     duration_s * (120.0 * left.c5 + duration_s * (0.5 * sixth + (duration_s / 6.0) * seventh));
             }
 
-            /** @brief Solve for the remaining adjoint residual and accumulate its effect separately.
-             * @param data Unchanged physical inputs and polynomial.
-             * @param[in,out] gradient Physical gradients including the initial adjoint contribution.
-             * @note The symmetric knot system reuses the primal factors with zero endpoint adjoints.
+            /** @brief Read the high coefficients used in the knot continuity equations.
+             * @param coefficients Physical coefficients of the primal or adjoint polynomial.
+             * @param segment Zero-based piece index.
+             * @return Local powers from the energy derivative order through the degree.
              */
-            void refineAdjoint(const Data &data, Gradients &gradient)
+            static HighCoefficients highAt(const CoefficientMatrix &coefficients, int segment)
             {
-                for (int pass = 0; pass < kCorrectionPasses; ++pass)
-                {
-                    auto left = zeroPositionHermite(0);
-                    for (int knot = 1; knot < data.num_segments_; ++knot)
-                    {
-                        const auto right = zeroPositionHermite(knot);
-                        addContinuityResidual(knot, left, right, residual_);
-                        left = right;
-                    }
-
-                    // The residual becomes the right-hand side for the next pass.
-                    adjoint_ = residual_;
-                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, data.num_segments_, adjoint_);
-                    accumulateAdjoint(data, gradient);
-                }
+                const int base = segment * kCoefficientCount;
+                return {coefficients.row(base + 4), coefficients.row(base + 5), coefficients.row(base + 6),
+                        coefficients.row(base + 7)};
             }
 
-            /** @brief Add zero-position corrections directly to coefficients to avoid repeating cancellation.
-             * @param[in,out] data Unpublished spline. Corrections preserve waypoint and clamped boundary constraints.
+            /** @brief Correct the derivative jumps while preserving both endpoint states of the full spline.
+             * @param segments Number of prepared pieces.
+             * @param[in,out] coefficients Primal or adjoint polynomial to refine in place.
+             * @param seeds Optional coefficient partials prescribing adjoint jumps. Primal jumps are zero.
+             * @note The adjoint workspace holds one correction at a time. Only the polynomial accumulates them.
              */
-            void refineCoefficients(Data &data)
+            void refineCoefficients(int segments, CoefficientMatrix &coefficients,
+                                    const CoefficientMatrix *seeds = nullptr)
             {
-                auto &coefficients = data.trajectory_.coefficients_;
-                const auto highAt = [&](int segment) -> HighCoefficients
-                {
-                    const int base = segment * kCoefficientCount;
-                    return {coefficients.row(base + 4), coefficients.row(base + 5), coefficients.row(base + 6),
-                            coefficients.row(base + 7)};
-                };
-
                 for (int pass = 0; pass < kCorrectionPasses; ++pass)
                 {
                     adjoint_.setZero();
-                    for (int knot = 1; knot < data.num_segments_; ++knot)
+                    for (int knot = 1; knot < segments; ++knot)
                     {
-                        addContinuityResidual(knot, highAt(knot - 1), highAt(knot), adjoint_);
+                        if (seeds != nullptr)
+                        {
+                            const int row = knot * kDerivativesPerKnot;
+                            const int base = knot * kCoefficientCount;
+                            adjoint_.row(row) = seeds->row(base + 1);
+                            adjoint_.row(row + 1) = 0.5 * seeds->row(base + 2);
+                            adjoint_.row(row + 2) = (1.0 / 6.0) * seeds->row(base + 3);
+                        }
+                        addContinuityResidual(knot, highAt(coefficients, knot - 1), highAt(coefficients, knot),
+                                              adjoint_);
                     }
-                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, data.num_segments_, adjoint_);
-                    // Keep the node states used by the pullback consistent with the published polynomial.
-                    derivatives_ += adjoint_;
-                    for (int segment = 0; segment < data.num_segments_; ++segment)
+                    detail::solveWithFactors<kDerivativesPerKnot>(factors_, segments, adjoint_);
+
+                    for (int segment = 0; segment < segments; ++segment)
                     {
                         const auto high = zeroPositionHermite(segment);
                         const int base = segment * kCoefficientCount;
@@ -5249,26 +5326,39 @@ namespace SplineTrajectory
                 }
             }
 
-            /** @brief Add the interpolation constraint's contribution using endpoint identities.
-             * @param data Physical spline data borrowed for this call.
-             * @param[in,out] gradient Physical point, time and clamped-boundary gradients.
-             * @note The adjoint polynomial has zero positions and knot derivatives from adjoint_.
-             *       Integration by parts gives point/boundary forces; the polarized Hamiltonian
-             *       gives time corrections without constructing dA/dT or differentiating the solver.
+            /** @brief Contract the adjoint polynomial with the physical endpoint variations.
+             * @tparam Dual Use the refined polynomial with prescribed jumps, including the local Hermite terms.
+             * @param data Physical spline satisfying the interpolation conditions.
+             * @param[in,out] gradient Receives point, duration and clamped derivative contributions.
+             * @note The bilinear endpoint form is constant along a piece. Contracting at the left
+             *       endpoint avoids translating the primal and adjoint polynomials to the right.
              */
+            template <bool Dual>
             void accumulateAdjoint(const Data &data, Gradients &gradient) const
             {
                 for (int segment = 0; segment < data.num_segments_; ++segment)
                 {
                     const auto &powers = time_powers_[segment];
                     const int coefficient_row = segment * kCoefficientCount;
-                    const int left_row = segment * kDerivativesPerKnot;
-
-                    // Map knot adjoints to a polynomial with zero endpoint positions.
-                    const RowVector adjoint_v_left = adjoint_.row(left_row);
-                    const RowVector adjoint_a_left = adjoint_.row(left_row + 1);
-                    const RowVector adjoint_j_left = adjoint_.row(left_row + 2);
-                    const auto high = zeroPositionHermite(segment);
+                    HighCoefficients high;
+                    RowVector adjoint_v_left;
+                    RowVector adjoint_a_left;
+                    RowVector adjoint_j_left;
+                    if constexpr (Dual)
+                    {
+                        high = highAt(adjoint_coefficients_, segment);
+                        adjoint_v_left = adjoint_coefficients_.row(coefficient_row + 1);
+                        adjoint_a_left = 2.0 * adjoint_coefficients_.row(coefficient_row + 2);
+                        adjoint_j_left = 6.0 * adjoint_coefficients_.row(coefficient_row + 3);
+                    }
+                    else
+                    {
+                        high = zeroPositionHermite(segment);
+                        const int left_row = segment * kDerivativesPerKnot;
+                        adjoint_v_left = adjoint_.row(left_row);
+                        adjoint_a_left = adjoint_.row(left_row + 1);
+                        adjoint_j_left = adjoint_.row(left_row + 2);
+                    }
 
                     // Endpoint forces use physical derivatives of the adjoint polynomial.
                     const RowVector adjoint_snap = 24.0 * high.c4;

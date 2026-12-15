@@ -32,7 +32,7 @@ namespace
      */
     void checkScalar(double actual, double expected, const char *message)
     {
-        constexpr double kTolerance = 1e-9;
+        constexpr double kTolerance = 1e-10;
         require(std::abs(actual - expected) <= kTolerance * std::max(1.0, std::abs(expected)), message);
     }
 
@@ -131,10 +131,18 @@ namespace
         // depends only on the total duration, with derivative equal to minus the integrand.
         const double density = kFactorial * kFactorial * direction.squaredNorm();
         checkScalar(spline.energy(), 2.0 * density, "Constant energy density");
-        const auto checkGradient = [density](const typename Spline::Gradients &gradient)
+        const Eigen::Vector3d end_force = 2.0 * kFactorial * direction;
+        const auto checkGradient = [density, &end_force](const typename Spline::Gradients &gradient)
         {
             constexpr double kWaypointTolerance = 1e-8;
             require(gradient.waypoints.norm() <= kWaypointTolerance * density, "Stationary waypoint gradients");
+            // Integration by parts leaves only the highest clamped derivative at either end.
+            const auto &start = gradient.boundary.start;
+            const auto &end = gradient.boundary.end;
+            const auto &first = Degree == 5 ? start.a : start.j;
+            const auto &last = Degree == 5 ? end.a : end.j;
+            require(first.isApprox(-end_force, kWaypointTolerance), "Initial clamped gradient");
+            require(last.isApprox(end_force, kWaypointTolerance), "Final clamped gradient");
             for (int i = 0; i < gradient.size(); ++i)
             {
                 checkScalar(gradient.durations(i), -density, "Short mesh duration gradient");
@@ -162,6 +170,8 @@ namespace
                                  0.8496732026143791},
                        Reference{1.0 / 32, 2782.9983556229463, 87.67902957632963, -3046.035444351935,
                                  -3947.8319597982113, -192618.49147258585},
+                       Reference{1.0 / 256, 205461.3176995303, 759.0908703093897, -207738.59031045847,
+                                 -306088.2555556953, -106273299.8108828},
                        Reference{1.0 / 1024, 3338287.2784963227, 3063.022890861384, -3347476.3471689066,
                                  -4998876.535644928, -6854331720.900359},
                        Reference{1.0 / 131072, 54973379426.599045, 393207.0001792872, -54974559047.59959,
@@ -172,12 +182,16 @@ namespace
                                  -1.3332120112256651, -1.191551600230175},
                        Reference{1.0 / 8, -120.25983805689292, -24.896591814871133, 194.94961350150632,
                                  243.82066335260131, 2833.4203175443827},
+                       Reference{1.0 / 32, -3773.000524448213, -141.0422194406622, 4196.127182770199,
+                                 9023.531038101288, 267646.1310379173},
                        Reference{1.0 / 64, -16814.52237868975, -300.2376842595552, 17715.23543146842,
                                  41130.00440168211, 2268265.462237699},
                        Reference{1.0 / 1024, -4761412.612793971, -5099.430723128265, 4776710.9049633555,
                                  11887545.156807695, 9784113127.365025}});
 
+        checkAdjacentShortSegments<5>(1.0 / 128);
         checkAdjacentShortSegments<5>(1.0 / 512);
+        checkAdjacentShortSegments<7>(1.0 / 16);
         checkAdjacentShortSegments<7>(1.0 / 64);
     }
 } // namespace

@@ -12,7 +12,7 @@ For positive durations, let R be the longest duration divided by the shortest. C
 use the scalar tridiagonal solve throughout. Quintic and septic splines select one strategy
 for both construction and the coefficient adjoint when the durations change.
 
-| Spline | Block LDLT | LDLT with residual correction | Normalized pivoted band |
+| Spline | Block LDLT | Equilibrated LDLT with residual correction | Normalized pivoted band |
 | --- | ---: | ---: | ---: |
 | Quintic | R < 23.00 | 23.00 ≤ R < 406.37 | R ≥ 406.37 |
 | Septic | R < 4.34 | 4.34 ≤ R < 36.76 | R ≥ 36.76 |
@@ -28,6 +28,42 @@ The pivoted band uses `long double` internally and costs more per segment. Its s
 reserved when the segment count changes. No solver clips durations or changes the input time
 axis. Inputs, intermediate powers and outputs must stay in the representable range of their
 respective types. These thresholds do not guarantee an error bound for arbitrary inputs.
+
+### Equilibration and the adjoint polynomial
+
+At each interior knot, let D contain the diagonal entries of the local Hessian block and
+let S = D^(−1/2). The factorization scales the diagonal block on both sides by S and the
+coupling to the previous physical block on the left by S. This makes the local diagonal
+entries one before elimination. Converting the small factors back to physical coordinates
+once lets construction, the adjoint and both residual corrections use the same substitutions.
+The blocks remain 2 × 2 for quintics and 3 × 3 for septics.
+
+Equilibration alone cannot prevent cancellation between local coefficient partials and
+the knot response. The refined path combines them in a piecewise polynomial q before
+evaluating the endpoint forces. For degree d = 2m − 1 and a coefficient partial g[k],
+the jump in derivative d − k of q at the start of each piece is
+
+```math
+q^{(d-k)}(0^+) - q_{\mathrm{prev}}^{(d-k)}(T_{\mathrm{prev}}) =
+(-1)^{m+k} g[k] / k!, \qquad 1 \le k \le d.
+```
+
+Each piece ends at zero adjoint position. The high-index seeds (k ≥ m) determine the
+left Hermite data. The remaining seeds prescribe jumps in the higher derivatives, so the
+residual sweeps can reuse the primal knot equations. The constant coefficient partial g[0]
+acts directly on the left waypoint. Clamped endpoints have their own derivative terms.
+
+For a polynomial variation v of degree at most d, the bilinear form
+
+```math
+B(q,v) = \sum_{k=0}^d (-1)^{m+k} q^{(d-k)} v^{(k)}
+```
+
+is constant on a piece because consecutive terms cancel on differentiation. Summing its
+endpoint differences gives the coefficient pullback. A moving right endpoint contributes
+−B(q,p′) to the duration gradient of a piece p. Evaluating this expression at the left
+endpoint uses the stored coefficients directly. The refined path reserves one adjoint
+polynomial in place of the former knot residual buffer when the segment count changes.
 
 ## Short-segment stress case
 
