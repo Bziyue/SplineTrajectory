@@ -1303,6 +1303,21 @@ namespace SplineTrajectory
                 }
             }
             buffers_.prepare(segment_count, auxiliary, static_cast<Eigen::Index>(sample_count));
+            if (prepared_.sample_capability)
+            {
+                // Seed even reused records. A new mesh can have the same total number of nodes.
+                for (int segment = 0; segment < segment_count; ++segment)
+                {
+                    for (int step = 0; step <= options.integration_steps; ++step)
+                    {
+                        const int index = segment * (options.integration_steps + 1) + step;
+                        auto &sample = buffers_.integral_samples[index];
+                        sample.point = integralPoint(segment, step, 0.0, 0.0, 0.0);
+                        sample.trap_weight = prepared_.nodes[step].weight;
+                    }
+                }
+            }
+
             // Fixed parameters are initialized once; only auxiliary maps can later change them.
             state_.durations = prepared_.problem.durations;
             state_.waypoints = prepared_.problem.waypoints;
@@ -2028,33 +2043,31 @@ namespace SplineTrajectory
          */
         void accumulateSampleCostGradients()
         {
-            const auto &samples = buffers_.integral_samples;
-            const auto &sample_position_gradients = buffers_.sample_position_grad_buffer;
-            const auto &sample_time_gradients = buffers_.sample_time_grad_buffer;
-            auto &grad_coeffs = buffers_.grad_coeffs;
-            auto &grad_times = buffers_.grad_times;
-            auto &trajectory_time_grad = buffers_.trajectory_time_grad_buffer;
-            const Eigen::Index sample_count = static_cast<Eigen::Index>(samples.size());
-            trajectory_time_grad.setZero();
-
-            for (Eigen::Index sample_idx = 0; sample_idx < sample_count; ++sample_idx)
+            const int nodes = prepared_.options.integration_steps + 1;
+            for (int segment = 0; segment < prepared_.num_segments; ++segment)
             {
-                const IntegralSample &sample = samples[sample_idx];
-                const int segment_index = sample.point.segment_index;
-                const int base_row = segment_index * Spline::kCoefficientCount;
-                const Vector grad_position = sample_position_gradients.row(sample_idx).transpose();
-
-                // Exact component tests preserve tiny nonzero partials and propagate NaNs.
-                if ((grad_position.array() != 0.0).any())
+                const int base = segment * Spline::kCoefficientCount;
+                auto coefficients = buffers_.grad_coeffs.template middleRows<Spline::kCoefficientCount>(base);
+                double duration_partial = buffers_.grad_times(segment);
+                double time_partial = 0.0;
+                for (int step = 0; step < nodes; ++step)
                 {
-                    grad_coeffs.template block<Spline::kCoefficientCount, DIM>(base_row, 0).noalias() +=
-                        sample.b_p.transpose() * grad_position.transpose();
-                    grad_times(segment_index) += grad_position.dot(sample.v) * sample.point.alpha;
-                }
+                    const int index = segment * nodes + step;
+                    const auto &sample = buffers_.integral_samples[index];
+                    const auto position_partial = buffers_.sample_position_grad_buffer.row(index);
+                    // Exact component tests preserve tiny nonzero partials and propagate NaNs.
+                    if ((position_partial.array() != 0.0).any())
+                    {
+                        coefficients.noalias() += sample.b_p.transpose() * position_partial;
+                        duration_partial += position_partial.dot(sample.v) * sample.point.alpha;
+                    }
 
-                const double grad_time = sample_time_gradients(sample_idx);
-                grad_times(segment_index) += grad_time * sample.point.alpha;
-                trajectory_time_grad(segment_index) += grad_time;
+                    const double explicit_time = buffers_.sample_time_grad_buffer(index);
+                    duration_partial += explicit_time * sample.point.alpha;
+                    time_partial += explicit_time;
+                }
+                buffers_.grad_times(segment) = duration_partial;
+                buffers_.trajectory_time_grad_buffer(segment) = time_partial;
             }
 
             accumulateTrajectoryTimeGradients();
@@ -2110,10 +2123,17 @@ namespace SplineTrajectory
         {
             auto &sample =
                 buffers_.integral_samples[point.segment_index * (point.step_count + 1) + point.step_index];
-            sample.point = point;
-            sample.trap_weight = prepared_.nodes[point.step_index].weight;
-            sample.b_p =
-                prepared_.nodes[point.step_index].basis.row(kPosition).array() * powers.transpose().array();
+            // A rejected integral can leave a partially updated segment. Cache by node so retries are safe.
+            if (sample.point.segment_duration != point.segment_duration)
+            {
+                sample.point.segment_duration = point.segment_duration;
+                sample.point.step_size = point.step_size;
+                sample.point.segment_time = point.segment_time;
+                sample.b_p =
+                    prepared_.nodes[point.step_index].basis.row(kPosition).array() * powers.transpose().array();
+            }
+            // Earlier segments can shift the absolute time even when the local duration is unchanged.
+            sample.point.trajectory_time = point.trajectory_time;
             sample.p = position;
             sample.v = velocity;
         }

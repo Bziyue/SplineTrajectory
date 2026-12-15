@@ -219,6 +219,58 @@ void testPositionBlocks()
     }
 }
 
+/** @brief Check reuse after a partial recording, an earlier time shift and an equal-size mesh change. */
+void testSampleCache()
+{
+    using namespace SplineTrajectory;
+    struct Objective
+    {
+        BlockPositionCost integral;
+    } objective;
+
+    Optimizer optimizer;
+    OptimizerOptions options;
+    options.record_samples = true;
+    options.integration_steps = 4;
+    auto problem = makeProblem();
+    require(bool(optimizer.prepare(problem, options, objective)), "prepare sample cache");
+    auto x = optimizer.initialGuess();
+    Eigen::VectorXd gradient(x.size());
+    require(bool(optimizer.evaluate(x, gradient, objective)), "record original samples");
+    const double second_start = optimizer.recordedSamples()[5].point.trajectory_time;
+
+    x(0) += 0.2;
+    objective.integral.fail_at = 2;
+    require(!optimizer.evaluate(x, gradient, objective) && optimizer.recordedSamples().empty(),
+            "hide incomplete sample records");
+    NoObjective empty;
+    require(bool(optimizer.evaluate(x, gradient, empty)), "record the retry without an integral");
+    const auto &records = optimizer.recordedSamples();
+    require(records[5].point.trajectory_time != second_start &&
+                records[5].point.trajectory_time == optimizer.polynomial().breakpoints()[1],
+            "changing the first duration shifts the second segment");
+    for (const auto &sample : records)
+    {
+        double power = 1.0;
+        for (int k = 0; k < Spline::kCoefficientCount; ++k)
+        {
+            require(std::abs(sample.b_p(k) - power) < 1e-12, "stale physical basis after rejection");
+            power *= sample.point.segment_time;
+        }
+    }
+
+    options.integration_steps = 9;
+    problem.durations.resize(1);
+    problem.waypoints.conservativeResize(2, 3);
+    require(bool(optimizer.prepare(problem, options, empty)), "prepare another ten-node mesh");
+    x = optimizer.initialGuess();
+    require(bool(optimizer.evaluate(x, gradient, empty)), "record on the new mesh");
+    const auto &middle = optimizer.recordedSamples()[5];
+    require(middle.point.segment_count == 1 && middle.point.step_index == 5 && middle.trap_weight == 1.0 &&
+                middle.point.alpha == 5.0 / 9.0 && std::abs(middle.b_p(1) - 1.2 * 5.0 / 9.0) < 1e-12,
+            "refresh sample topology and duration keys on reprepare");
+}
+
 void testRecordingAndBorrowedObjective()
 {
     Optimizer optimizer;
@@ -398,6 +450,7 @@ int main()
         testInputAndAcceptedState();
         testRecordingAndBorrowedObjective();
         testPositionBlocks();
+        testSampleCache();
         testVariableDimensionSpatialMap();
         testOneConstructionAndAdjoint();
     });
