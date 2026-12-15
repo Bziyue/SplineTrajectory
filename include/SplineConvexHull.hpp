@@ -854,7 +854,8 @@ namespace SplineTrajectory
                 for (int power = 0; power < count; ++power)
                 {
                     RowVector normalized_partial = RowVector::Zero();
-                    for (int row = 0; row < rows_per_segment; ++row)
+                    // The first leaf starts at zero. Powers above its control index have zero weight.
+                    for (int row = power; row < rows_per_segment; ++row)
                     {
                         normalized_partial += transform(row, power) * partials.row(row);
                     }
@@ -941,7 +942,9 @@ namespace SplineTrajectory
             for (; row + 1 < control_count; row += 2)
             {
                 Eigen::Matrix<double, 2, DIM> pair = Eigen::Matrix<double, 2, DIM>::Zero();
-                for (int power = 0; power < count; ++power)
+                // The second row sets the last nonzero power of this pair in the first leaf.
+                const int powers = row < count ? std::min(row + 2, count) : count;
+                for (int power = 0; power < powers; ++power)
                 {
                     pair.noalias() += transform.template block<2, 1>(row, power) * normalized.row(power);
                 }
