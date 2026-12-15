@@ -5,6 +5,48 @@ in each comparison use the same inputs and compiler settings. Results use C++17,
 Release optimization; **native** adds CPU-specific optimization with `-march=native`, while
 **generic** uses the compiler's default target. The README shows native results.
 
+## Single-core regression check
+
+[check_performance.py](../benchmarks/check_performance.py) records 32 median latencies in
+microseconds per call. The [reference file](../benchmarks/baselines/9700x-gcc15-native.json)
+was measured on one logical CPU of a Ryzen 7 9700X with GCC 15.2, Eigen 3.4 and native
+Release flags. A local baseline provides a comparison for a different build or machine.
+
+| Cases | Workload | Measured operation |
+| ---: | --- | --- |
+| 18 | Cubic, quintic and septic splines in 3D, 32 and 128 segments | Cached update, full refactorization and adjoint |
+| 4 | Septic optimizer, 32 and 128 segments, 16 intervals per segment | Cost and gradient with position-only or position-through-jerk integration |
+| 6 | Bezier conversion, 64 segments, degrees 3, 5 and 7 | Workspace update and additive adjoint |
+| 4 | Joint kinematics, sparse leaves and certified constraints | Joint update, joint adjoint, sparse adjoint and fused leaf cost with adjoint |
+
+The kernel benchmark alternates the first duration between 1.1 and 1.2 seconds to
+invalidate every cached factor. The other durations stay at 1.2 seconds. The cached
+and adjoint measurements use a uniform mesh. Kernel and optimizer results use the
+median of 15 batches of 2,000 and 1,500 calls respectively. Bezier results use the
+median of nine batches with adaptive iteration counts.
+
+The following Linux commands select one available CPU for both measurements.
+The second build uses the candidate sources and the same build configuration.
+The script requires a single-configuration Release build and Python 3.7 or later.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSPLINE_BUILD_BENCHMARKS=ON -DSPLINE_NATIVE_ARCH=ON
+cmake --build build --parallel 2
+cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+taskset -c "$cpu" python3 benchmarks/check_performance.py build --record build/baseline.json
+
+# After the source change
+cmake --build build --parallel 2
+taskset -c "$cpu" python3 benchmarks/check_performance.py build --check build/baseline.json
+```
+
+Recording requires a new file. Comparison rejects mismatched processor, build metadata
+or case sets. A latency increase above the default 10% threshold returns a nonzero exit
+code. `--max-regression` changes the threshold in percent. CPU frequency, power limits and
+other workloads can affect sub-microsecond measurements. Repeated runs under comparable
+load help distinguish persistent changes from noise. CTest checks the comparator with
+synthetic data so correctness tests remain independent of host speed.
+
 ## Spline kernels
 
 Construction and gradient tests cover cubic, quintic and septic splines at **25 sizes from
@@ -98,9 +140,9 @@ SUPER; central-difference errors are below `1.3e-6`.
 
 Solve timings use each backend's returned solution. All runs reported successful or stopped
 solver codes. Under the corpus's trajectory-agreement thresholds, native Optimizer and MINCO
-solutions agree in 67/72 GCOPTER cases and 61/72 SUPER cases. Some short-segment SUPER solutions
-exhibit gradient disagreement on reevaluation; the saved stress case and replay command are
-in [numerical notes](numerical_notes.md).
+solutions agree in 67/72 GCOPTER cases and 61/72 SUPER cases. The
+[short-segment regression](numerical_notes.md#short-segment-stress-case) measures backend
+agreement at a single fixed decision vector independently of the solver trajectory.
 
 ## Run the benchmarks
 

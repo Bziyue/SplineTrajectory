@@ -1,0 +1,48 @@
+{
+  "environment": {
+    "architecture": "x86_64",
+    "build": [
+      "compiler=GNU 15.2.0",
+      "eigen=3.4.0",
+      "build=Release",
+      "native=ON",
+      "flags= -O3 -DNDEBUG",
+      "options=-Wall -Wextra -Wpedantic -Werror -fno-fast-math -march=native"
+    ],
+    "processor": "AMD Ryzen 7 9700X 8-Core Processor"
+  },
+  "microseconds": {
+    "hull/3/backward_add": 0.42557270444423384,
+    "hull/3/update": 0.5050375210917379,
+    "hull/5/backward_add": 0.9305037191157347,
+    "hull/5/update": 0.7006412387875038,
+    "hull/7/backward_add": 0.8616220791607058,
+    "hull/7/update": 0.8757720145353178,
+    "hull/constraints/fused": 2.624269596571906,
+    "hull/joint/backward_add": 1.3572069145758663,
+    "hull/joint/update": 1.1628535703615177,
+    "hull/sparse/backward_add": 0.12327232388575933,
+    "kernel/3/128/backward": 1.617845,
+    "kernel/3/128/build": 1.324644,
+    "kernel/3/128/retime": 1.54719,
+    "kernel/3/32/backward": 0.4183715,
+    "kernel/3/32/build": 0.320661,
+    "kernel/3/32/retime": 0.385681,
+    "kernel/5/128/backward": 2.252482,
+    "kernel/5/128/build": 1.931126,
+    "kernel/5/128/retime": 2.7754535000000002,
+    "kernel/5/32/backward": 0.5610665,
+    "kernel/5/32/build": 0.4740015,
+    "kernel/5/32/retime": 0.674492,
+    "kernel/7/128/backward": 3.8486815,
+    "kernel/7/128/build": 2.8444985000000003,
+    "kernel/7/128/retime": 4.0888075,
+    "kernel/7/32/backward": 0.943773,
+    "kernel/7/32/build": 0.692607,
+    "kernel/7/32/retime": 1.004613,
+    "optimizer/0/128": 15.659787333333334,
+    "optimizer/0/32": 3.8844113333333334,
+    "optimizer/3/128": 32.33984533333333,
+    "optimizer/3/32": 8.092364666666667
+  }
+}
