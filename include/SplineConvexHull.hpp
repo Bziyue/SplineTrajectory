@@ -40,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -804,11 +805,65 @@ namespace SplineTrajectory
             }
         }
 
+        /** @brief Select a compile-time width for cubic through septic splines and their derivatives.
+         * @param operation Receives the actual control count or Eigen::Dynamic for larger inputs.
+         * @note The dynamic path keeps arbitrary polynomial degrees available without template expansion.
+         */
+        template <class Operation>
+        void dispatchControlCount(Operation &&operation) const
+        {
+            switch (controlsPerPiece())
+            {
+            case 1:
+                return operation(std::integral_constant<int, 1>{});
+            case 2:
+                return operation(std::integral_constant<int, 2>{});
+            case 3:
+                return operation(std::integral_constant<int, 3>{});
+            case 4:
+                return operation(std::integral_constant<int, 4>{});
+            case 5:
+                return operation(std::integral_constant<int, 5>{});
+            case 6:
+                return operation(std::integral_constant<int, 6>{});
+            case 7:
+                return operation(std::integral_constant<int, 7>{});
+            case 8:
+                return operation(std::integral_constant<int, 8>{});
+            default:
+                return operation(std::integral_constant<int, Eigen::Dynamic>{});
+            }
+        }
+
+        /** @brief Convert one normalized polynomial to all its Bezier pieces.
+         * @tparam Count Fixed number of controls in each piece.
+         * @param segment Source segment with normalized derivatives already available.
+         * @note Each column of the transform is contiguous across the controls of a piece.
+         */
+        template <int Count>
+        void writeFixedControls(int segment)
+        {
+            const auto normalized = normalized_derivative_.template middleRows<Count>(segment * Count);
+            const auto &transform = kernel_->stacked_power_to_control;
+            const int rows = kernel_->leaves_per_segment * Count;
+            for (int row = 0; row < rows; row += Count)
+            {
+                using Block = Eigen::Matrix<double, Count, DIM>;
+                Block controls = Block::Zero();
+                for (int power = 0; power < Count; ++power)
+                {
+                    controls.noalias() +=
+                        transform.col(power).template segment<Count>(row) * normalized.row(power);
+                }
+                controls_.template middleRows<Count>(segment * rows + row) = controls;
+            }
+        }
+
         /** @brief Accumulate adjacent control points together to reuse each normalized coefficient.
          * @param segment Source index with normalized derivatives already available.
          * @note Writes this segment's leaves without allocation. Handle an odd final row separately.
          */
-        void writeControls(int segment)
+        void writeDynamicControls(int segment)
         {
             const int count = controlsPerPiece();
             const auto normalized = normalized_derivative_.middleRows(segment * count, count);
@@ -868,7 +923,19 @@ namespace SplineTrajectory
                 {
                     normalized.row(power) = scales(power) * coefficients.row(base + power);
                 }
-                writeControls(segment);
+                dispatchControlCount(
+                    [&](auto width)
+                    {
+                        constexpr int count_per_piece = decltype(width)::value;
+                        if constexpr (count_per_piece == Eigen::Dynamic)
+                        {
+                            writeDynamicControls(segment);
+                        }
+                        else
+                        {
+                            writeFixedControls<count_per_piece>(segment);
+                        }
+                    });
 
                 // Subdivision fractions stay fixed. Only the physical times change.
                 const double piece_duration = duration / kernel_->leaves_per_segment;
