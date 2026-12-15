@@ -896,6 +896,10 @@ namespace SplineTrajectory
         }
 
     private:
+        // Joint integration reuses the same transpose on prefixes of source segments.
+        template <int>
+        friend class BezierKinematicsWorkspace;
+
         int num_source_segments_{0};
         bool initialized_{false};
 
@@ -1281,57 +1285,184 @@ namespace SplineTrajectory
                          Eigen::Ref<CoefficientMatrix> coefficient_gradients,
                          Eigen::Ref<Eigen::VectorXd> duration_gradients)
         {
-            assert(acceleration_hull_.isValid());
-            assert(position_gradients.rows() == positions_.rows());
-            assert(velocity_gradients.rows() == velocities_.rows());
-            assert(acceleration_gradients.rows() == accelerations().rows());
-            const int degree = acceleration_hull_.sourceDegree();
+            const ControlPartials partials{position_gradients, velocity_gradients, acceleration_gradients};
+            checkShapes(partials, coefficient_gradients, duration_gradients);
             const int leaves = acceleration_hull_.piecesPerSegment();
-            assert(coefficient_gradients.rows() == acceleration_hull_.numSourceSegments() * (degree + 1));
-            assert(duration_gradients.size() == acceleration_hull_.numSourceSegments());
-            const double position_scale = 1.0 / leaves / degree;
-            const double velocity_scale = 1.0 / leaves / (degree - 1);
-
+            const auto select_all = [](int)
+            {
+                return true;
+            };
             for (int segment = 0; segment < acceleration_hull_.numSourceSegments(); ++segment)
             {
-                const int first = segment * leaves;
-                const double width = acceleration_hull_.pieceInfo(first).duration;
-                const double position_step = width / degree;
-                const double velocity_step = width / (degree - 1);
-                RowVector position_partial = RowVector::Zero();
-                RowVector velocity_partial = RowVector::Zero();
-                double position_step_partial = 0.0;
-                double velocity_step_partial = 0.0;
-                for (int piece = first + leaves - 1; piece >= first; --piece)
-                {
-                    const int p = piece * (degree + 1);
-                    const int v = piece * degree;
-                    const int a = piece * (degree - 1);
-                    // Carry shared endpoint partials into the preceding leaf of this segment.
-                    position_partial += position_gradients.row(p + degree);
-                    for (int i = degree - 1; i >= 0; --i)
-                    {
-                        position_step_partial += position_partial.dot(velocities_.row(v + i));
-                        velocity_partial += velocity_gradients.row(v + i) + position_step * position_partial;
-                        position_partial += position_gradients.row(p + i);
-                        if (i > 0)
-                        {
-                            const int row = a + i - 1;
-                            velocity_step_partial += velocity_partial.dot(accelerations().row(row));
-                            acceleration_partials_.row(row) =
-                                acceleration_gradients.row(row) + velocity_step * velocity_partial;
-                        }
-                    }
-                }
-                coefficient_gradients.row(segment * (degree + 1)) += position_partial;
-                coefficient_gradients.row(segment * (degree + 1) + 1) += velocity_partial;
-                duration_gradients(segment) +=
-                    position_scale * position_step_partial + velocity_scale * velocity_step_partial;
+                backwardSegment(segment, (segment + 1) * leaves, partials, select_all, coefficient_gradients,
+                                duration_gradients);
             }
             acceleration_hull_.backwardAdd(acceleration_partials_, coefficient_gradients, duration_gradients);
         }
 
+        /** @brief Add a joint adjoint for the union of active position, velocity and acceleration leaves.
+         * @param position_gradients Full position buffer. Only selected rows are read.
+         * @param velocity_gradients Full velocity buffer. Only selected rows are read.
+         * @param acceleration_gradients Full acceleration buffer. Only selected rows are read.
+         * @param active_pieces Strictly increasing leaf indices. An empty list adds nothing.
+         * @param[in,out] coefficient_gradients Source local-power partials.
+         * @param[in,out] duration_gradients Independent physical duration partials at fixed coefficients.
+         * @pre Updated workspace and matching, non-aliasing buffers. Selected partials must be finite.
+         */
+        void backwardActiveAdd(const CoefficientMatrix &position_gradients,
+                               const CoefficientMatrix &velocity_gradients,
+                               const CoefficientMatrix &acceleration_gradients,
+                               const std::vector<int> &active_pieces,
+                               Eigen::Ref<CoefficientMatrix> coefficient_gradients,
+                               Eigen::Ref<Eigen::VectorXd> duration_gradients)
+        {
+            const ControlPartials partials{position_gradients, velocity_gradients, acceleration_gradients};
+            checkShapes(partials, coefficient_gradients, duration_gradients);
+            assert(std::adjacent_find(active_pieces.begin(), active_pieces.end(), std::greater_equal<int>()) ==
+                   active_pieces.end());
+            if (active_pieces.empty())
+            {
+                return;
+            }
+            assert(active_pieces.front() >= 0 && active_pieces.back() < acceleration_hull_.numPieces());
+            if (active_pieces.size() == static_cast<std::size_t>(acceleration_hull_.numPieces()))
+            {
+                backwardAdd(position_gradients, velocity_gradients, acceleration_gradients,
+                            coefficient_gradients, duration_gradients);
+                return;
+            }
+
+            // Integration restarts at each source knot. A selected leaf only depends on its own prefix.
+            const int leaves = acceleration_hull_.piecesPerSegment();
+            auto next = active_pieces.rbegin();
+            const auto consume = [&](int piece)
+            {
+                if (next == active_pieces.rend() || *next != piece)
+                {
+                    return false;
+                }
+                ++next;
+                return true;
+            };
+            while (next != active_pieces.rend())
+            {
+                const int last = *next;
+                const int segment = last / leaves;
+                backwardSegment(segment, last + 1, partials, consume, coefficient_gradients, duration_gradients);
+
+                // Ignore the untouched suffix of the scratch buffer, including values from older calls.
+                const int first = segment * leaves;
+                const int width = acceleration_hull_.controlsPerPiece();
+                const auto prefix = acceleration_partials_.middleRows(first * width, (last + 1 - first) * width);
+                acceleration_hull_.dispatchControlCount(
+                    [&](auto count)
+                    {
+                        acceleration_hull_.template backwardRange<decltype(count)::value>(
+                            segment, 0, prefix, coefficient_gradients, duration_gradients);
+                    });
+            }
+        }
+
     private:
+        /** @brief Borrowed, piece-major partials with different row counts per derivative. */
+        struct ControlPartials
+        {
+            const CoefficientMatrix &position;
+            const CoefficientMatrix &velocity;
+            const CoefficientMatrix &acceleration;
+        };
+
+        /** @brief Check the shared storage preconditions for both adjoint paths in debug builds.
+         * @param partials Input buffers matching the three control arrays.
+         * @param coefficients Source coefficient output.
+         * @param durations Source duration output in seconds.
+         */
+        void checkShapes([[maybe_unused]] const ControlPartials &partials,
+                         [[maybe_unused]] const Eigen::Ref<CoefficientMatrix> &coefficients,
+                         [[maybe_unused]] const Eigen::Ref<Eigen::VectorXd> &durations) const
+        {
+            assert(acceleration_hull_.isValid());
+            assert(partials.position.rows() == positions_.rows());
+            assert(partials.velocity.rows() == velocities_.rows());
+            assert(partials.acceleration.rows() == accelerations().rows());
+            assert(coefficients.rows() == acceleration_hull_.numSourceSegments() *
+                                              (acceleration_hull_.sourceDegree() + 1));
+            assert(durations.size() == acceleration_hull_.numSourceSegments());
+        }
+
+        /** @brief Reverse the integration chain up to the last selected leaf of one source segment.
+         * @param segment Source index, with independent initial position and velocity.
+         * @param end Exclusive global leaf index for the prefix to propagate.
+         * @param partials Input control gradients. Unselected rows may be uninitialized.
+         * @param is_active Called once per leaf in reverse order, including gaps.
+         * @param[in,out] coefficient_gradients Accumulated source coefficient partials.
+         * @param[in,out] duration_gradients Accumulated source duration partials at fixed coefficients.
+         */
+        template <class Selection>
+        EIGEN_ALWAYS_INLINE void backwardSegment(int segment, int end, const ControlPartials &partials,
+                                                  Selection is_active,
+                                                  Eigen::Ref<CoefficientMatrix> coefficient_gradients,
+                                                  Eigen::Ref<Eigen::VectorXd> duration_gradients)
+        {
+            const int degree = acceleration_hull_.sourceDegree();
+            const int leaves = acceleration_hull_.piecesPerSegment();
+            const int first = segment * leaves;
+            const double width = acceleration_hull_.pieceInfo(first).duration;
+            const double position_step = width / degree;
+            const double velocity_step = width / (degree - 1);
+            RowVector position_partial = RowVector::Zero();
+            RowVector velocity_partial = RowVector::Zero();
+            double position_step_partial = 0.0;
+            double velocity_step_partial = 0.0;
+
+            // Even inactive leaves carry endpoint gradients from later active leaves.
+            for (int piece = end - 1; piece >= first; --piece)
+            {
+                const bool active = is_active(piece);
+                const int position_base = piece * (degree + 1);
+                const int velocity_base = piece * degree;
+                const int acceleration_base = piece * (degree - 1);
+                if (active)
+                {
+                    position_partial += partials.position.row(position_base + degree);
+                }
+                for (int i = degree - 1; i >= 0; --i)
+                {
+                    position_step_partial += position_partial.dot(velocities_.row(velocity_base + i));
+                    if (active)
+                    {
+                        velocity_partial += partials.velocity.row(velocity_base + i) +
+                                            position_step * position_partial;
+                        position_partial += partials.position.row(position_base + i);
+                    }
+                    else
+                    {
+                        velocity_partial += position_step * position_partial;
+                    }
+                    if (i > 0)
+                    {
+                        const int row = acceleration_base + i - 1;
+                        velocity_step_partial += velocity_partial.dot(accelerations().row(row));
+                        auto target = acceleration_partials_.row(row);
+                        if (active)
+                        {
+                            target = partials.acceleration.row(row) + velocity_step * velocity_partial;
+                        }
+                        else
+                        {
+                            target = velocity_step * velocity_partial;
+                        }
+                    }
+                }
+            }
+
+            // Position and velocity at the source knot are independent physical coefficients.
+            coefficient_gradients.row(segment * (degree + 1)) += position_partial;
+            coefficient_gradients.row(segment * (degree + 1) + 1) += velocity_partial;
+            duration_gradients(segment) += (1.0 / leaves / degree) * position_step_partial +
+                                           (1.0 / leaves / (degree - 1)) * velocity_step_partial;
+        }
+
         Hull acceleration_hull_;
         CoefficientMatrix positions_;
         CoefficientMatrix velocities_;

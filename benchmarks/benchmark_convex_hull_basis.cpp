@@ -240,13 +240,31 @@ namespace
 
         // Time just the adjoint. Both paths receive the same position partials on every eighth leaf.
         Matrix masked = Matrix::Zero(dp.rows(), 3);
+        Matrix masked_velocity = Matrix::Zero(dv.rows(), 3);
+        Matrix masked_acceleration = Matrix::Zero(da.rows(), 3);
         std::vector<int> active;
         for (int piece = 0; piece < position.numPieces(); piece += 8)
         {
             active.push_back(piece);
             const int first = piece * (degree + 1);
             masked.middleRows(first, degree + 1) = dp.middleRows(first, degree + 1);
+            masked_velocity.middleRows(piece * degree, degree) = dv.middleRows(piece * degree, degree);
+            const int acceleration_first = piece * (degree - 1);
+            masked_acceleration.middleRows(acceleration_first, degree - 1) =
+                da.middleRows(acceleration_first, degree - 1);
         }
+        measure_all("joint_masked_backward_add",
+                    [&]()
+                    {
+                        joint.backwardAdd(masked, masked_velocity, masked_acceleration, coefficients, durations);
+                        benchmark_sink += coefficients(0, 0) + durations(0);
+                    });
+        measure_all("joint_active_backward_add",
+                    [&]()
+                    {
+                        joint.backwardActiveAdd(dp, dv, da, active, coefficients, durations);
+                        benchmark_sink += coefficients(0, 0) + durations(0);
+                    });
         const double dense_time = medianNanoseconds(
             [&]()
             {

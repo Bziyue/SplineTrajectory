@@ -547,6 +547,54 @@ void checkActivePieces()
     }
 }
 
+/** @brief Compare sparse joint pullbacks with explicit masks, including holes before active endpoints. */
+void checkActiveKinematics()
+{
+    const std::vector<std::vector<int>> selections{
+        {}, {3}, {0, 3, 9, 11}, {1, 4, 6, 7, 8}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}};
+    for (int count : {3, 4, 6, 8, 11})
+    {
+        const Matrix coefficients = Matrix::Random(3 * count, 3);
+        const auto polynomial = makePolynomial({0.8, 1.2, 0.5}, coefficients, count);
+        SplineTrajectory::BezierKinematicsWorkspace<3> joint;
+        joint.prepare(polynomial, 2);
+        joint.update(polynomial);
+
+        for (const auto &active : selections)
+        {
+            // Poison unused rows so carrying a later endpoint cannot silently read inactive gradients.
+            const auto make_partials = [&](int width)
+            {
+                Matrix values = Matrix::Constant(12 * width, 3, std::numeric_limits<double>::quiet_NaN());
+                for (int piece : active)
+                {
+                    values.middleRows(piece * width, width).setRandom();
+                }
+                return values;
+            };
+            const Matrix position = make_partials(count);
+            const Matrix velocity = make_partials(count - 1);
+            const Matrix acceleration = make_partials(count - 2);
+            Matrix dc = Matrix::Ones(coefficients.rows(), 3);
+            Eigen::VectorXd dt = Eigen::VectorXd::Ones(3);
+            Matrix expected_dc = dc;
+            Eigen::VectorXd expected_dt = dt;
+            joint.backwardAdd(position.array().isFinite().select(position, 0.0),
+                              velocity.array().isFinite().select(velocity, 0.0),
+                              acceleration.array().isFinite().select(acceleration, 0.0),
+                              expected_dc, expected_dt);
+
+            allocation_test::begin();
+            Eigen::internal::set_is_malloc_allowed(false);
+            joint.backwardActiveAdd(position, velocity, acceleration, active, dc, dt);
+            Eigen::internal::set_is_malloc_allowed(true);
+            require(allocation_test::end() == 0, "Joint active adjoint allocated memory");
+            require(dc.isApprox(expected_dc, 1e-12), "Joint active coefficient gradient");
+            require(dt.isApprox(expected_dt, 1e-12), "Joint active duration gradient");
+        }
+    }
+}
+
 void checkFixedTopologyEigenAllocationFree()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -643,6 +691,7 @@ int main()
         checkWorkspaceAndPieceTimeAdjoint(generator);
         checkUpdateWithOptions();
         checkActivePieces();
+        checkActiveKinematics();
         checkJointKinematics();
         checkNumericalRange();
         checkResourceLimits();
