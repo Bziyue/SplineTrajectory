@@ -309,6 +309,53 @@ void checkUpdateWithOptions()
     verify(makePolynomial({0.9, 1.2, 0.8}, Matrix::Random(24, 3), 8), {Deriv::Pos, 1});
 }
 
+/** @brief Check fixed and dynamic transforms against de Casteljau evaluation and the adjoint identity.
+ * @tparam Dim Spatial dimension, including scalar and row-major vector storage.
+ */
+template <int Dim>
+void checkBezierDimensions()
+{
+    using Polynomial = SplineTrajectory::PPolyND<Dim>;
+    using Points = typename Polynomial::CoefficientMatrix;
+    const std::vector<double> knots{-0.5, 0.25, 1.5};
+    for (int count : {4, 6, 8, 9, 10})
+    {
+        const Points coefficients = Points::Random(2 * count, Dim);
+        const auto polynomial = Polynomial::create(knots, coefficients, count);
+        for (int order = 0; order < count; ++order)
+        {
+            for (int depth : {0, 1, 3})
+            {
+                auto hull = SplineTrajectory::toBezier(polynomial, order, depth);
+                for (int piece = 0; piece < hull.numPieces(); ++piece)
+                {
+                    // Midpoint subdivision does not depend on the power conversion matrix.
+                    Points values = hull.pieceControls(piece);
+                    for (int remaining = hull.controlsPerPiece() - 1; remaining > 0; --remaining)
+                    {
+                        for (int i = 0; i < remaining; ++i)
+                        {
+                            values.row(i) = 0.5 * (values.row(i) + values.row(i + 1));
+                        }
+                    }
+                    const auto &info = hull.pieceInfo(piece);
+                    const auto expected = polynomial.evaluate(info.start_time + 0.5 * info.duration, order);
+                    require((values.row(0).transpose() - expected).norm() < 1e-10 * (1.0 + expected.norm()),
+                            "Bezier midpoint differs from the physical derivative");
+                }
+
+                // For fixed times the coefficient map is linear, including all leaf restrictions.
+                const Points partials = Points::Random(hull.controls().rows(), Dim);
+                const auto gradient = hull.backward(partials);
+                const double primal = hull.controls().cwiseProduct(partials).sum();
+                const double dual = coefficients.cwiseProduct(gradient.coefficients).sum();
+                require(std::abs(primal - dual) < 1e-11 * (1.0 + std::abs(primal) + std::abs(dual)),
+                        "Bezier transpose does not reproduce the forward pairing");
+            }
+        }
+    }
+}
+
 void checkFixedTopologyEigenAllocationFree()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -405,6 +452,9 @@ int main()
         checkWorkspaceAndPieceTimeAdjoint(generator);
         checkUpdateWithOptions();
         checkFixedTopologyEigenAllocationFree();
+        checkBezierDimensions<1>();
+        checkBezierDimensions<2>();
+        checkBezierDimensions<3>();
 
     });
 }
