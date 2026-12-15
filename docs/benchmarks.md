@@ -128,3 +128,27 @@ convex-hull benchmark executables are available in `build/benchmarks/`.
 
 GCOPTER and SUPER source revisions are recorded in the [upstream manifest](../benchmarks/planners/upstream/manifest.json).
 The large_scale comparison uses the bundled [minimum-jerk and minimum-snap implementations](../include/large_scale_traj_optimizer/).
+
+## Single-threaded optimizer solve check
+
+Each cell compares `aed10db` / `cf1e611`. The [optimizer benchmark](../benchmarks/benchmark_optimizer.cpp)
+used the GCOPTER L-BFGS header, 3D septic splines, 16 integration steps and no sample recording.
+The integral penalized position alone (order 0) or position through jerk (order 3). Times are
+medians of 21 solves pinned to one core on a Ryzen 7 9700X with GCC 15.2 and
+`-O3 -DNDEBUG -march=native -fno-fast-math`. To repeat, set `BENCH_LBFGS_HEADER` to the
+GCOPTER header path, compile once per `BENCH_DERIVATIVE_ORDER` and run each binary with `21 solve`.
+
+| Order | Segments | Solve (µs) | Iterations | Evaluations | Final cost | Gradient ∞-norm | Return code |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2 | 15.49 / 14.09 | 24 / 24 | 27 / 27 | 1.877384 / 1.877384 | 1.06e-5 / 1.06e-5 | 1 / 1 |
+| 0 | 8 | 868.67 / 609.82 | 420 / 356 | 471 / 391 | 5.874966 / 5.875072 | 0.0947 / 0.2584 | 1 / 1 |
+| 0 | 32 | 5373.75 / 4616.80 | 500 / 500 | 552 / 538 | 141.2491 / 141.8843 | 168.97 / 123.17 | -1008 / -1008 |
+| 3 | 2 | 27.63 / 27.75 | 29 / 29 | 32 / 32 | 1.981028 / 1.981028 | 1.78e-4 / 1.78e-4 | 1 / 1 |
+| 3 | 8 | 1067.68 / 1095.88 | 341 / 347 | 369 / 382 | 6.319322 / 6.319067 | 0.5105 / 0.1901 | 1 / 1 |
+| 3 | 32 | 7491.95 / 7582.60 | 500 / 500 | 533 / 547 | 141.7883 / 142.9711 | 112.63 / 66.47 | -1008 / -1008 |
+
+Code 1 means the relative cost change met the stopping criterion. Neither version reached
+the gradient tolerance. Both 32-segment cases exhausted the iteration budget (code -1008).
+Rounding changes can alter the line search and the number of evaluations. The 8-segment
+position solve saved 80 evaluations, while the jerk solve took 13 more. Compare fixed
+candidates separately when measuring the cost of a single evaluation.
