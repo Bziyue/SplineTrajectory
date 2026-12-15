@@ -23,7 +23,7 @@
 */
 
 /** @file SplineConvexHull.hpp
- * @brief Shared immutable Bezier/MINVO kernels and exclusive differentiable hull workspaces.
+ * @brief Shared immutable Bezier kernels and exclusive differentiable hull workspaces.
  */
 
 #ifndef SPLINE_CONVEX_HULL_HPP
@@ -45,16 +45,9 @@
 
 namespace SplineTrajectory
 {
-    enum class ConvexHullBasis
-    {
-        Bezier,
-        MINVO
-    };
-
-    /** @brief Conversion basis, physical derivative order and binary subdivision depth. */
+    /** @brief Physical derivative order and binary subdivision depth. */
     struct HullOptions
     {
-        ConvexHullBasis basis = ConvexHullBasis::Bezier;
         DerivativeOrder derivative_order = Deriv::Pos;
         int subdivision_depth = 0;
     };
@@ -64,7 +57,6 @@ namespace SplineTrajectory
         /** @brief Topology-only conversion data, shared as const across dimensions and workspaces. */
         struct ConvexHullKernel
         {
-            ConvexHullBasis basis = ConvexHullBasis::Bezier;
             int source_num_coeffs = 0;
             int derivative_order = 0;
             int degree = 0;
@@ -77,21 +69,6 @@ namespace SplineTrajectory
 
         struct HullKernelFactory
         {
-            /** @brief Build the configured basis transform from ascending powers.
-             * @param basis Supported Bezier or MINVO basis.
-             * @param degree Supported nonnegative degree with representable conversion arithmetic.
-             * @return Owned conversion matrix; supported degree and allocation size are caller preconditions.
-             * @note Reentrant; allocation exceptions propagate normally.
-             */
-            static Eigen::MatrixXd powerToControlMatrix(ConvexHullBasis basis, int degree)
-            {
-                if (basis == ConvexHullBasis::Bezier)
-                {
-                    return bezierPowerToControlMatrix(degree);
-                }
-                return minvoPowerToControlMatrix(degree);
-            }
-
             /** @brief Compute a binomial coefficient using symmetry.
              * @param n Nonnegative power.
              * @param k Number of elements selected.
@@ -131,7 +108,7 @@ namespace SplineTrajectory
              * @param degree Nonnegative polynomial degree.
              * @return Owned unit-interval matrix for ascending powers.
              */
-            static Eigen::MatrixXd bezierPowerToControlMatrix(int degree)
+            static Eigen::MatrixXd powerToControlMatrix(int degree)
             {
                 Eigen::MatrixXd matrix = Eigen::MatrixXd::Zero(degree + 1, degree + 1);
                 for (int i = 0; i <= degree; ++i)
@@ -144,115 +121,20 @@ namespace SplineTrajectory
                 return matrix;
             }
 
-            /** @brief Load the precomputed MINVO conversion.
-         * @param degree Nonnegative polynomial degree.
-         * @return Owned unit-interval matrix for degrees zero through seven.
-         */
-            static Eigen::MatrixXd minvoPowerToControlMatrix(int degree)
-            {
-                // Derived from getA_MV(degree, [0, 1]) for degrees 0 through 7 using B = A^{-T} in ascending powers.
-                // MINVO solution data: Copyright (c) 2020 Jesus Tordesillas Torres,
-                // MIT Aerospace Controls Laboratory, BSD-3-Clause. See
-                // THIRD_PARTY_NOTICES.md.
-                Eigen::MatrixXd matrix(degree + 1, degree + 1);
-                switch (degree)
-                {
-                case 0:
-                    matrix << 1.0;
-                    break;
-                case 1:
-                    matrix << 1.0, 0.0, 1.0, 1.0;
-                    break;
-                case 2:
-                    matrix << 0.9999999999999999, -0.07735026889434268, -0.07735026889434268,
-                        1.0000000000000002, 0.5000000000000001, 0.16666666649618495, 1.0000000000000009,
-                        1.0773502688943430, 1.0773502688943430;
-                    break;
-                case 3:
-                    matrix << 1.0000000000000002, -0.07454782086322333, -0.05111494427287730,
-                        -0.03203276811028855, 1.0000000000000002, 0.20395194315405324, -0.04627261955020995,
-                        -0.09273094095157490, 1.0000000000000009, 0.79604805684594740, 0.54582349414168410,
-                        0.34205725283878580, 1.0000000000000013, 1.07454782086322420, 1.09798069745357000,
-                        1.10233139788132740;
-                    break;
-                case 4:
-                    matrix << 0.9999999999999999, -0.07116896486408000, -0.04442474424479857,
-                        -0.03105263393515785, -0.02526085139144257, 0.9999999999999996, 0.09437199289145079,
-                        -0.06104394324429762, -0.06166517120990710, -0.04642786622261585, 1.0000000000000010,
-                        0.50000000000000080, 0.18036721916374074, 0.02055082874561072, -0.04866949316244124,
-                        1.0000000000000056, 0.90562800710855010, 0.75021207097280120, 0.59541736280266210,
-                        0.45648118758542390, 1.0000000000000089, 1.07116896486408050, 1.09791318548336130,
-                        1.11128529579300170, 1.11707707833671680;
-                    break;
-                case 5:
-                    matrix << 0.9999999999999992, -0.06471861202015976, -0.03728008486153074,
-                        -0.02577637793955953, -0.02027573243110871, -0.01678273037232765, 0.9999999999999981,
-                        0.03314986095853732, -0.06548114210849208, -0.05530463802397501, -0.04362718953107343,
-                        -0.03671639115121680, 0.9999999999999979, 0.33755289971473396, 0.05836232551993632,
-                        -0.02920033164741221, -0.04690387913496401, -0.04376447946695088, 1.0000000000000033,
-                        0.66244710028526650, 0.38325652609046760, 0.19162860906301790, 0.06985980171536514,
-                        -0.00289284310805573, 1.0000000000000273, 0.96685013904146560, 0.86821913597443030,
-                        0.75941162882288220, 0.65210506607971930, 0.55106609785798630, 1.0000000000000457,
-                        1.06471861202016440, 1.09215713917878450, 1.10809195941544010, 1.11802371823857680,
-                        1.12396005909786360;
-                    break;
-                case 6:
-                    matrix << 0.99999999999999822, -0.060228927502977987, -0.033755692487772944,
-                        -0.023855836203916802, -0.019121785378066126, -0.016235170513163748,
-                        -0.014282189352672938, 0.99999999999999911, 0.004635647049236109, -0.057491939345686513,
-                        -0.043549624552338302, -0.033205509446734088, -0.026978635943569296,
-                        -0.022753790797390143, 1.00000000000000090, 0.22809674652208098, 0.000222735192258446,
-                        -0.045338417799847111, -0.046433799578532789, -0.040367247492681377,
-                        -0.035004509179091745, 1.00000000000000330, 0.50000000000000078, 0.20208114478650321,
-                        0.053121717179754259, -0.013079987577292137, -0.037902830909487220,
-                        -0.043795656142563442, 0.99999999999999978, 0.77190325347790933, 0.54402924214809056,
-                        0.36171638381037630, 0.22386929668608069, 0.12332604691066712, 0.052220886847337070,
-                        0.99999999999998934, 0.99536435295072534, 0.93323676655581100, 0.85716686536754871,
-                        0.77749876449153965, 0.69834970553022380, 0.62183490172905553, 0.99999999999998490,
-                        1.06022892750292260, 1.08670216251813700, 1.10327554124949740, 1.11468311452284910,
-                        1.12277231829914070, 1.12845695483490950;
-                    break;
-                case 7:
-                    matrix << 0.9999999999999978, -0.05550234532091862, -0.03015649917329037,
-                        -0.02126221894516797, -0.01693417728228520, -0.01426182870806678, -0.01240847743086744,
-                        -0.01102231756545113, 0.9999999999999968, -0.01444679376549229, -0.05377370181851387,
-                        -0.03962596388999581, -0.03098345173577396, -0.02595197185380287, -0.02265469217115398,
-                        -0.02032295522350399, 0.9999999999999989, 0.16240204644755055, -0.01852864608397268,
-                        -0.03991647484819192, -0.03471412550958872, -0.02817909967291144, -0.02334086394352624,
-                        -0.01983518262002364, 1.0000000000000002, 0.37541364567871430, 0.09567905676542685,
-                        -0.00828476061039229, -0.03998426794247088, -0.04550931887029734, -0.04303904824639800,
-                        -0.03898747361466550, 0.9999999999999966, 0.62458635432125740, 0.34485176540797230,
-                        0.16908099387050880, 0.06557453237678527, 0.00815792452254936, -0.02134796454472514,
-                        -0.03470825213367175, 1.0000000000000047, 0.83759795355248600, 0.65666726102096370,
-                        0.49712439725365380, 0.36417171158916700, 0.25647652752942990, 0.17100937846907616,
-                        0.10437656210132987, 1.0000000000000855, 1.01444679376569670, 0.97511988571265720,
-                        0.92164523973107760, 0.86266536797520940, 0.80179130271730500, 0.74089987603029060,
-                        0.68109926252276930, 1.0000000000001545, 1.05550234532123470, 1.08084819146883060,
-                        1.09729975738827350, 1.10918508474248930, 1.11815986662014440, 1.12506079881288020,
-                        1.13037277122710170;
-                    break;
-                default:
-                    assert(false && "MINVO degree must be in [0, 7]");
-                    break;
-                }
-                return matrix;
-            }
-
             struct KernelKey
             {
-                ConvexHullBasis basis;
                 int source_count;
                 int derivative_order;
                 int depth;
 
-                /** @brief Order kernels by the four inputs that determine the transformation.
+                /** @brief Order kernels by the three inputs that determine the transformation.
                  * @param other Another conversion key.
                  * @return True when this key precedes the other in lexicographic order.
                  */
                 bool operator<(const KernelKey &other) const
                 {
-                    return std::tie(basis, source_count, derivative_order, depth) <
-                           std::tie(other.basis, other.source_count, other.derivative_order, other.depth);
+                    return std::tie(source_count, derivative_order, depth) <
+                           std::tie(other.source_count, other.derivative_order, other.depth);
                 }
             };
 
@@ -298,14 +180,12 @@ namespace SplineTrajectory
             }
 
             /** @brief Precompute an immutable normalized-power conversion for trusted topology.
-             * @param basis Supported conversion basis.
              * @param source_num_coeffs Source coefficient count.
              * @param derivative_order Physical derivative order below the source coefficient count.
              * @param subdivision_depth Binary depth in [0, 16], asserted before shifting.
              * @return Shared owning kernel; allocation sizes must fit memory and index capacity.
              */
-            static std::shared_ptr<const ConvexHullKernel> buildKernel(ConvexHullBasis basis,
-                                                                       int source_num_coeffs,
+            static std::shared_ptr<const ConvexHullKernel> buildKernel(int source_num_coeffs,
                                                                        int derivative_order,
                                                                        int subdivision_depth)
             {
@@ -318,7 +198,6 @@ namespace SplineTrajectory
                 const Eigen::Index stacked_rows = Eigen::Index(leaves) * control_count;
 
                 auto kernel = std::make_shared<ConvexHullKernel>();
-                kernel->basis = basis;
                 kernel->source_num_coeffs = source_num_coeffs;
                 kernel->derivative_order = derivative_order;
                 kernel->degree = degree;
@@ -328,7 +207,7 @@ namespace SplineTrajectory
                 kernel->derivative_factors.resize(control_count);
                 kernel->leaf_begin_fractions.resize(leaves);
 
-                const Eigen::MatrixXd basis_matrix = powerToControlMatrix(basis, degree);
+                const Eigen::MatrixXd basis_matrix = powerToControlMatrix(degree);
                 // At depth zero the restriction is the identity.
                 if (leaves == 1)
                 {
@@ -349,21 +228,19 @@ namespace SplineTrajectory
             }
 
             /** @brief Reuse or construct the immutable conversion for a trusted topology.
-             * @param basis Supported conversion basis.
              * @param source_num_coeffs Source coefficient count.
              * @param derivative_order Physical derivative order.
              * @param subdivision_depth Binary depth in [0, 16].
              * @return Shared owning kernel; cache access is synchronized and does not retain expired workspaces.
              */
-            static std::shared_ptr<const ConvexHullKernel> acquireKernel(ConvexHullBasis basis,
-                                                                         int source_num_coeffs,
+            static std::shared_ptr<const ConvexHullKernel> acquireKernel(int source_num_coeffs,
                                                                          int derivative_order,
                                                                          int subdivision_depth)
             {
                 using Cache = std::map<KernelKey, std::weak_ptr<const ConvexHullKernel>>;
                 static Cache cache;
                 static std::mutex cache_mutex;
-                const KernelKey key{basis, source_num_coeffs, derivative_order, subdivision_depth};
+                const KernelKey key{source_num_coeffs, derivative_order, subdivision_depth};
                 {
                     std::lock_guard<std::mutex> lock(cache_mutex);
                     const auto found = cache.find(key);
@@ -377,7 +254,7 @@ namespace SplineTrajectory
                 }
 
                 // Build outside the lock. On a race, keep the first published kernel that is still alive.
-                auto candidate = buildKernel(basis, source_num_coeffs, derivative_order, subdivision_depth);
+                auto candidate = buildKernel(source_num_coeffs, derivative_order, subdivision_depth);
                 std::lock_guard<std::mutex> lock(cache_mutex);
                 auto &entry = cache[key];
                 if (auto published = entry.lock())
@@ -396,8 +273,7 @@ namespace SplineTrajectory
      *
      * Rows in controls() are piece-major. Every piece owns degree()+1 consecutive
      * rows. A subdivision depth s creates 2^s pieces for every source polynomial
-     * segment. Both Bezier and MINVO can be subdivided; MINVO is available for
-     * degrees 0 through 7.
+     * segment. Subdivision preserves the original Bezier curve.
      *
      * Topology-only conversion matrices live in a shared immutable ConvexHullKernel.
      * Each object retains only its source values, control points, temporal
@@ -489,7 +365,7 @@ namespace SplineTrajectory
 
         /** @brief Configure and update an owning hull workspace from one polynomial.
          * @param polynomial Valid source in physical time; values are copied, not borrowed.
-         * @param options Conversion basis, physical derivative order and subdivision depth.
+         * @param options Physical derivative order and subdivision depth.
          * @return Independent mutable workspace with a shared immutable conversion kernel.
          * @pre Supported options and topology within available memory and index capacity.
          * @note Allocates and synchronizes the kernel cache; allocation failures propagate normally.
@@ -507,10 +383,10 @@ namespace SplineTrajectory
         /** @brief Allocate a fixed topology and acquire its immutable conversion kernel.
          * @param num_source_segments Positive source segment count.
          * @param source_num_coeffs Positive source coefficient count per segment.
-         * @param options Basis, physical derivative order and binary subdivision depth.
+         * @param options Physical derivative order and binary subdivision depth.
          * @note Topology sizes must fit supported indices and available memory.
-         * @pre Positive counts, a supported basis, 0 <= derivative_order < source_num_coeffs,
-         *      subdivision depth in [0, 16], and MINVO degree <= 7; resulting row counts fit int indices.
+         * @pre Positive counts, 0 <= derivative_order < source_num_coeffs,
+         *      subdivision depth in [0, 16]; resulting row counts fit int indices.
          * @note Successful preparation leaves isPrepared() true and isValid() false.
          */
         void prepare(int num_source_segments, int source_num_coeffs, HullOptions options = {})
@@ -519,7 +395,7 @@ namespace SplineTrajectory
             assert(num_source_segments > 0);
             initialized_ = false;
             auto kernel = detail::HullKernelFactory::acquireKernel(
-                options.basis, source_num_coeffs, options.derivative_order.value(), options.subdivision_depth);
+                source_num_coeffs, options.derivative_order.value(), options.subdivision_depth);
             kernel_.reset();
             num_source_segments_ = num_source_segments;
             const int control_count = kernel->degree + 1;
@@ -565,7 +441,7 @@ namespace SplineTrajectory
 
         /** @brief Update with explicit options, preparing storage only when topology or options change.
          * @param polynomial Valid source polynomial, borrowed for this call.
-         * @param options Supported basis, derivative order and subdivision depth.
+         * @param options Physical derivative order and subdivision depth.
          * @pre Valid polynomial and supported options, as required by prepare().
          * @note Preparation may allocate and synchronize the kernel cache; matching updates do neither.
          */
@@ -597,21 +473,21 @@ namespace SplineTrajectory
 
         /** @brief Compare topology and conversion options without allocating or locking.
          * @param polynomial Valid source polynomial, borrowed for this call.
-         * @param options Supported basis, derivative order and subdivision depth.
+         * @param options Physical derivative order and subdivision depth.
          * @return True if the current storage and transform can be reused.
          */
         template <int MaxCoefficients>
         bool matches(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options) const
         {
             return kernel_ && polynomial.isValid() && polynomial.numSegments() == num_source_segments_ &&
-                   polynomial.coefficientCount() == kernel_->source_num_coeffs && options.basis == basis() &&
+                   polynomial.coefficientCount() == kernel_->source_num_coeffs &&
                    options.derivative_order == derivativeOrder() &&
                    options.subdivision_depth == subdivisionDepth();
         }
 
         /** @brief Configure storage; may allocate and synchronize the shared kernel cache.
          * @param polynomial Valid source; only its topology is read during this call.
-         * @param options Supported basis, derivative order and subdivision depth.
+         * @param options Physical derivative order and subdivision depth.
          * @note Topology sizes must fit supported indices and available memory.
          * @note Requires exclusive workspace access; the source is neither retained nor changed.
          */
@@ -619,14 +495,6 @@ namespace SplineTrajectory
         void prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options = {})
         {
             prepare(polynomial.numSegments(), polynomial.coefficientCount(), options);
-        }
-
-        /** @brief Inspect the configured control basis.
-         * @return Selected basis, defaulting to Bezier before preparation.
-         */
-        ConvexHullBasis basis() const
-        {
-            return kernel_ ? kernel_->basis : ConvexHullBasis::Bezier;
         }
 
         /** @brief Inspect the physical derivative used for controls.
@@ -870,13 +738,12 @@ namespace SplineTrajectory
         }
 
         /** @brief Matrix B such that control = B * normalized_ascending_power.
-         * @param basis Supported Bezier or MINVO basis.
-         * @param degree Nonnegative polynomial degree; MINVO requires degree <= 7.
+         * @param degree Nonnegative polynomial degree.
          * @return Owned conversion matrix; degree and allocation size are caller preconditions.
          */
-        static Eigen::MatrixXd powerToControlMatrix(ConvexHullBasis basis, int degree)
+        static Eigen::MatrixXd powerToControlMatrix(int degree)
         {
-            return detail::HullKernelFactory::powerToControlMatrix(basis, degree);
+            return detail::HullKernelFactory::powerToControlMatrix(degree);
         }
 
     private:
@@ -1027,24 +894,9 @@ namespace SplineTrajectory
                                              DerivativeOrder derivative_order = Deriv::Pos,
                                              int subdivision_depth = 0)
     {
-        return ConvexHullWorkspace<DIM>::fromPPoly(
-            polynomial, {ConvexHullBasis::Bezier, derivative_order, subdivision_depth});
+        return ConvexHullWorkspace<DIM>::fromPPoly(polynomial, {derivative_order, subdivision_depth});
     }
 
-    /** @brief Create an owning MINVO hull for a polynomial or derivative of degree zero through seven.
-     * @param polynomial Valid source; copied values do not borrow its lifetime.
-     * @param derivative_order Physical derivative order, between zero and the source degree.
-     * @param subdivision_depth Binary subdivision depth in [0, 16].
-     * @return Prepared, updated workspace; may allocate; topology and allocation size are caller preconditions.
-     */
-    template <int DIM, int MaxCoefficients>
-    inline ConvexHullWorkspace<DIM> toMINVO(const PPolyND<DIM, MaxCoefficients> &polynomial,
-                                            DerivativeOrder derivative_order = Deriv::Pos,
-                                            int subdivision_depth = 0)
-    {
-        return ConvexHullWorkspace<DIM>::fromPPoly(
-            polynomial, {ConvexHullBasis::MINVO, derivative_order, subdivision_depth});
-    }
 } // namespace SplineTrajectory
 
 #endif

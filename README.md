@@ -16,7 +16,7 @@ interface, and differentiable convex-hull conversions.
 - Analytic energy gradients derived from Hamiltonian conservation and variational principles.
 - A generic `SplineOptimizer` for reusable variable maps and objective components.
 - Sequential sampling with reusable derivative coefficients.
-- Bezier / MINVO convex-hull conversion, subdivision and gradient propagation.
+- Bezier convex-hull conversion, subdivision and gradient propagation.
 
 | Spline Type | Polynomial Degree | Minimizes the Integral of | MINCO Equivalent |
 | --- | ---: | --- | --- |
@@ -30,7 +30,7 @@ The library is organized into three public headers:
 | --- | --- |
 | `SplineTrajectory.hpp` | Splines, energy gradients, piecewise polynomials and sampling |
 | `SplineOptimizer.hpp` | Decision variables, objective composition and gradient propagation |
-| `SplineConvexHull.hpp` | Bezier / MINVO control points, subdivision and adjoints |
+| `SplineConvexHull.hpp` | Bezier control points, subdivision and adjoints |
 
 ## 🔁 Gradient Propagation
 
@@ -66,9 +66,9 @@ for custom maps and objective protocols.
 ## 📐 Spline Convex-Hull Conversion
 
 `SplineConvexHull.hpp` converts each polynomial segment, or one of its derivatives, into
-Bezier or MINVO control points without changing the represented curve.
+Bezier control points without changing the represented curve.
 
-- `toBezier()` and `toMINVO()` create control-point workspaces; included MINVO bases cover degrees 0–7.
+- `toBezier()` creates a control-point workspace.
 - Binary subdivision produces tighter local bounds while preserving the trajectory.
 - `prepare()` prepares conversion data; `update()` and `backwardAdd()` reuse workspace storage.
 - Control-point gradients propagate to both polynomial coefficients and segment durations.
@@ -76,7 +76,7 @@ Bezier or MINVO control points without changing the represented curve.
 If all controls lie in a convex corridor, the entire corresponding curve piece lies in it.
 Velocity and acceleration controls similarly provide conservative bounds over a whole piece.
 
-![Bezier subdivision and MINVO convex hulls](docs/images/convex_hull_basis_comparison.png)
+![Bezier subdivision](docs/images/bezier_subdivision_depths.png)
 
 [Conversion guide](docs/convex_hull.md) · [Derivation (中文)](docs/convex_hull_basis_zh.md) ·
 [Optimizer example](examples/convex_hull_optimizer.cpp)
@@ -240,7 +240,7 @@ Choose costs by the planning requirement; custom functors return a `double` (cos
 | --- | --- |
 | Smoothness and total duration | `energy_weight`, `duration_weight` |
 | Pointwise obstacles, speed or acceleration | `integral` |
-| Bezier / MINVO control constraints | `coefficient` |
+| Bezier control constraints | `coefficient` |
 | Waypoint, boundary or additional duration costs | `parameter` |
 | Coupled costs across samples | `sample` |
 | Regularization in decision coordinates | `decision` |

@@ -6,7 +6,7 @@
 | [Build and integration](building.md) | Requirements, CMake options and library integration |
 | [Trajectory](trajectory.md) | Construction, sampling, energy and adjoints |
 | [Optimizer](optimizer.md) | Objective stages, parameterization and solver callbacks |
-| [Convex hulls](convex_hull.md) | Bezier / MINVO bounds, subdivision and gradients |
+| [Convex hulls](convex_hull.md) | Bezier bounds, subdivision and gradients |
 | [Examples](../examples/README.md) | Runnable trajectory optimization problems |
 | [Tests](../tests/README.md) | Test suites and commands |
 | [Benchmarks](benchmarks.md) | Performance comparisons and test methods |

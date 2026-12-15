@@ -17,7 +17,7 @@ struct HullCost
         for (int derivative = 0; derivative < 3; ++derivative)
         {
             auto &hull = hulls[derivative];
-            hull.prepare(polynomial, {SplineTrajectory::ConvexHullBasis::Bezier, derivative, 1});
+            hull.prepare(polynomial, {derivative, 1});
             control_gradients[derivative].resize(hull.numPieces() * hull.controlsPerPiece(), 2);
         }
     }

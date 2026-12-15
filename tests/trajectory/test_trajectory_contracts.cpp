@@ -79,7 +79,7 @@ template<int DIM> void checkHullDimension()
     using Poly = PPolyND<DIM, 8>;
     typename Poly::CoefficientMatrix coefficients = Poly::CoefficientMatrix::Random(16, DIM);
     auto polynomial = Poly::create({0.2, 1.4, 2.7}, coefficients, 8);
-    auto hull = toMINVO(polynomial, 2, 2);
+    auto hull = toBezier(polynomial, 2, 2);
     typename Poly::CoefficientMatrix weights = Poly::CoefficientMatrix::Random(hull.controls().rows(), DIM);
     auto partials = hull.backward(weights);
     const double primal = (hull.controls().array() * weights.array()).sum();
@@ -98,8 +98,8 @@ void checkHull()
     require(!h1.isPrepared() && !h1.isValid(), "Default hull state");
     h1.prepare(p1); h3.prepare(p3);
     require(h1.isPrepared() && !h1.isValid() && h1.matches(p1, {}), "Configured hull state");
-    require(detail::HullKernelFactory::acquireKernel(ConvexHullBasis::Bezier, 4, 0, 0) ==
-            detail::HullKernelFactory::acquireKernel(ConvexHullBasis::Bezier, 4, 0, 0), "Identical kernels must be shared across spatial dimensions");
+    require(detail::HullKernelFactory::acquireKernel(4, 0, 0) ==
+            detail::HullKernelFactory::acquireKernel(4, 0, 0), "Identical kernels must be shared across spatial dimensions");
     h1.update(p1);
     require(h1.isValid(), "Updated hull state");
     auto moved = std::move(h1);

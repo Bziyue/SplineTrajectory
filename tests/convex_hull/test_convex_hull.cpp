@@ -35,25 +35,23 @@ PPoly makePolynomial(const std::vector<double> &durations,
 }
 
 double objective(const PPoly &polynomial,
-                 SplineTrajectory::ConvexHullBasis basis,
                  int derivative,
                  int subdivision_depth,
                  const Matrix &weights)
 {
     auto representation = Hull::fromPPoly(
-        polynomial, {basis, derivative, subdivision_depth});
+        polynomial, {derivative, subdivision_depth});
     return (representation.controls().array() * weights.array()).sum();
 }
 
 void checkRepresentationValues(const PPoly &polynomial,
-                               SplineTrajectory::ConvexHullBasis basis,
                                int derivative,
                                int subdivision_depth)
 {
     auto representation = Hull::fromPPoly(
-        polynomial, {basis, derivative, subdivision_depth});
+        polynomial, {derivative, subdivision_depth});
     const Eigen::MatrixXd transform =
-        Hull::powerToControlMatrix(basis, representation.degree());
+        Hull::powerToControlMatrix(representation.degree());
     const Eigen::MatrixXd inverse = transform.inverse();
     const int degree = representation.degree();
 
@@ -91,8 +89,7 @@ void checkRepresentationValues(const PPoly &polynomial,
     }
 }
 
-void checkBackward(SplineTrajectory::ConvexHullBasis basis,
-                   int derivative,
+void checkBackward(int derivative,
                    int subdivision_depth,
                    std::mt19937 &generator)
 {
@@ -108,7 +105,7 @@ void checkBackward(SplineTrajectory::ConvexHullBasis basis,
 
     PPoly polynomial = makePolynomial(durations, coefficients, num_coefficients);
     auto representation = Hull::fromPPoly(
-        polynomial, {basis, derivative, subdivision_depth});
+        polynomial, {derivative, subdivision_depth});
 
     Matrix weights(representation.controls().rows(), 3);
     for (Eigen::Index row = 0; row < weights.rows(); ++row)
@@ -129,9 +126,9 @@ void checkBackward(SplineTrajectory::ConvexHullBasis basis,
             minus(row, col) -= epsilon;
             const double numerical =
                 (objective(makePolynomial(durations, plus, num_coefficients),
-                           basis, derivative, subdivision_depth, weights) -
+                           derivative, subdivision_depth, weights) -
                  objective(makePolynomial(durations, minus, num_coefficients),
-                           basis, derivative, subdivision_depth, weights)) /
+                           derivative, subdivision_depth, weights)) /
                 (2.0 * epsilon);
             max_coefficient_error = std::max(
                 max_coefficient_error,
@@ -148,9 +145,9 @@ void checkBackward(SplineTrajectory::ConvexHullBasis basis,
         minus[segment] -= epsilon;
         const double numerical =
             (objective(makePolynomial(plus, coefficients, num_coefficients),
-                       basis, derivative, subdivision_depth, weights) -
+                       derivative, subdivision_depth, weights) -
              objective(makePolynomial(minus, coefficients, num_coefficients),
-                       basis, derivative, subdivision_depth, weights)) /
+                       derivative, subdivision_depth, weights)) /
             (2.0 * epsilon);
         max_duration_error = std::max(
             max_duration_error,
@@ -178,14 +175,14 @@ void checkWorkspaceAndPieceTimeAdjoint(std::mt19937 &generator)
         makePolynomial(durations, coefficients, num_coefficients);
     Hull workspace;
     workspace.prepare(
-        polynomial, {SplineTrajectory::ConvexHullBasis::MINVO, 2, 3});
+        polynomial, {2, 3});
     workspace.update(polynomial);
     const auto reference = Hull::fromPPoly(
-        polynomial, {SplineTrajectory::ConvexHullBasis::MINVO, 2, 3});
+        polynomial, {2, 3});
     require((workspace.controls() - reference.controls()).norm() < 1e-13,
             "Workspace update differs from one-shot conversion.");
-    require(SplineTrajectory::detail::HullKernelFactory::acquireKernel(SplineTrajectory::ConvexHullBasis::MINVO, 8, 2, 3) ==
-            SplineTrajectory::detail::HullKernelFactory::acquireKernel(SplineTrajectory::ConvexHullBasis::MINVO, 8, 2, 3),
+    require(SplineTrajectory::detail::HullKernelFactory::acquireKernel(8, 2, 3) ==
+            SplineTrajectory::detail::HullKernelFactory::acquireKernel(8, 2, 3),
             "Identical topologies did not reuse the shared immutable kernel.");
 
     Matrix control_gradients(workspace.controls().rows(), 3);
@@ -302,15 +299,14 @@ void checkUpdateWithOptions()
 
     const Matrix coefficients = Matrix::Random(12, 3);
     auto polynomial = makePolynomial({0.8, 1.2}, coefficients, 6);
-    verify(polynomial, {ConvexHullBasis::Bezier, Deriv::Pos, 0});
-    verify(polynomial, {ConvexHullBasis::MINVO, Deriv::Pos, 0});
-    verify(polynomial, {ConvexHullBasis::MINVO, Deriv::Vel, 0});
-    verify(polynomial, {ConvexHullBasis::MINVO, Deriv::Vel, 2});
+    verify(polynomial, {Deriv::Pos, 0});
+    verify(polynomial, {Deriv::Vel, 0});
+    verify(polynomial, {Deriv::Vel, 2});
     polynomial = makePolynomial({1.1, 0.7}, 0.5 * coefficients, 6);
-    verify(polynomial, {ConvexHullBasis::MINVO, Deriv::Vel, 2});
-    verify(makePolynomial({0.9}, Matrix::Random(6, 3), 6), {ConvexHullBasis::MINVO, Deriv::Vel, 2});
-    verify(makePolynomial({0.9}, Matrix::Random(8, 3), 8), {ConvexHullBasis::MINVO, Deriv::Vel, 2});
-    verify(makePolynomial({0.9, 1.2, 0.8}, Matrix::Random(24, 3), 8), {ConvexHullBasis::Bezier, Deriv::Pos, 1});
+    verify(polynomial, {Deriv::Vel, 2});
+    verify(makePolynomial({0.9}, Matrix::Random(6, 3), 6), {Deriv::Vel, 2});
+    verify(makePolynomial({0.9}, Matrix::Random(8, 3), 8), {Deriv::Vel, 2});
+    verify(makePolynomial({0.9, 1.2, 0.8}, Matrix::Random(24, 3), 8), {Deriv::Pos, 1});
 }
 
 void checkFixedTopologyEigenAllocationFree()
@@ -340,7 +336,7 @@ void checkFixedTopologyEigenAllocationFree()
     Hull hull;
     hull.prepare(
         spline.numSegments(), Spline::kCoefficientCount,
-        {SplineTrajectory::ConvexHullBasis::Bezier, 1, 2});
+        {1, 2});
     hull.update(spline.polynomial());
 
     SplineMatrix control_gradients =
@@ -361,7 +357,7 @@ void checkFixedTopologyEigenAllocationFree()
         if (const auto status = spline.update(
             durations, waypoints, 0.25, boundary); !status) { throw std::runtime_error(status.message); }
         hull.update(spline.polynomial());
-        hull.update(spline.polynomial(), {SplineTrajectory::ConvexHullBasis::Bezier, 1, 2});
+        hull.update(spline.polynomial(), {1, 2});
         coefficient_gradients.setZero();
         duration_gradients.setZero();
         hull.backwardAdd(
@@ -393,25 +389,19 @@ int main()
         for (int derivative = 0; derivative < num_coefficients; ++derivative)
         {
             checkRepresentationValues(
-                polynomial, SplineTrajectory::ConvexHullBasis::Bezier,
-                derivative, 3);
-            checkRepresentationValues(
-                polynomial, SplineTrajectory::ConvexHullBasis::MINVO,
-                derivative, 3);
+                polynomial, derivative, 3);
         }
 
         checkBackward(
-            SplineTrajectory::ConvexHullBasis::Bezier, 0, 3, generator);
+            0, 3, generator);
         checkBackward(
-            SplineTrajectory::ConvexHullBasis::Bezier, 2, 2, generator);
+            2, 2, generator);
         checkBackward(
-            SplineTrajectory::ConvexHullBasis::Bezier, 6, 1, generator);
+            6, 1, generator);
         checkBackward(
-            SplineTrajectory::ConvexHullBasis::MINVO, 0, 3, generator);
+            3, 2, generator);
         checkBackward(
-            SplineTrajectory::ConvexHullBasis::MINVO, 3, 2, generator);
-        checkBackward(
-            SplineTrajectory::ConvexHullBasis::MINVO, 7, 1, generator);
+            7, 1, generator);
         checkWorkspaceAndPieceTimeAdjoint(generator);
         checkUpdateWithOptions();
         checkFixedTopologyEigenAllocationFree();

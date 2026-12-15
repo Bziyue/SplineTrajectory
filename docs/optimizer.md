@@ -94,7 +94,7 @@ Use one optimizer and mutable cost workspace per simultaneous solve.
 | --- | --- |
 | Smoothness and total duration | `energy_weight`, `duration_weight` |
 | Pointwise obstacles, speed, acceleration, jerk or snap penalties | `integral` |
-| Bezier / MINVO control constraints | `coefficient` |
+| Bezier control constraints | `coefficient` |
 | Waypoint, boundary or extra duration costs | `parameter` |
 | Coupled costs across multiple sampled positions | `sample` |
 | Special regularization in decision coordinates | `decision` |

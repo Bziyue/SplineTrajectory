@@ -40,8 +40,7 @@ Cost functions remain in the individual examples; [Penalties.hpp](support/Penalt
 the shared box and derivative penalties.
 
 For an ESDF map, replace `CircleDistance::query()` with the map's distance and spatial gradient
-in the same coordinate frame. For MINVO controls, change the basis in `HullCost` configuration
-from `ConvexHullBasis::Bezier` to `ConvexHullBasis::MINVO`.
+in the same coordinate frame.
 
 The optimization examples accept `--check-gradients` to check their initial objective
 before solving. Full callback signatures are in the [optimizer reference](../docs/optimizer.md).

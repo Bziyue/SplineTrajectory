@@ -11,7 +11,7 @@ cmake --build build --parallel
 | `trajectory/` / `trajectory` | Polynomials, sampling and object lifetimes |
 | `gradients/` / `gradients` | Energy, waypoint, duration and boundary derivatives |
 | `optimizer/` / `optimizer` | Objective composition, maps, workspace and numerical failures |
-| `convex_hull/` / `convex_hull` | Bezier/MINVO values, subdivision and adjoints |
+| `convex_hull/` / `convex_hull` | Bezier values, subdivision and adjoints |
 | `compile/` / `compile` | Public headers, callback signatures, English/Chinese README programs and API-page programs |
 | `support/` | Shared checks and allocation counters |
 | `../examples/` / `examples` | Runnable examples and objective gradients |

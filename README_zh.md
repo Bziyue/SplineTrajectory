@@ -15,7 +15,7 @@
 - 基于 Hamiltonian 守恒与变分原理的解析能量梯度。
 - 通用 `SplineOptimizer`，支持复用变量映射与目标组件。
 - 顺序采样复用导数系数。
-- Bezier / MINVO 凸包转换、细分与梯度传播。
+- Bezier 凸包转换、细分与梯度传播。
 
 | 样条类型 | 多项式次数 | 最小化的平方积分 | MINCO 对应形式 |
 | --- | ---: | --- | --- |
@@ -29,7 +29,7 @@
 | --- | --- |
 | `SplineTrajectory.hpp` | 样条、能量梯度、分段多项式与采样 |
 | `SplineOptimizer.hpp` | 决策变量、目标组合与梯度传播 |
-| `SplineConvexHull.hpp` | Bezier / MINVO 控制点、细分与伴随反传 |
+| `SplineConvexHull.hpp` | Bezier 控制点、细分与伴随反传 |
 
 ## 🔁 梯度传播
 
@@ -60,10 +60,10 @@
 
 ## 📐 样条凸包转换
 
-`SplineConvexHull.hpp` 将每个多项式段或其导数转换为 Bezier / MINVO 控制点，
+`SplineConvexHull.hpp` 将每个多项式段或其导数转换为 Bezier 控制点，
 保持所表示的曲线不变。
 
-- `toBezier()`、`toMINVO()` 创建控制点工作区；内置 MINVO 基覆盖 0–7 次多项式。
+- `toBezier()` 创建控制点工作区。
 - 二分细分收紧局部包络，同时保持轨迹不变。
 - `prepare()` 准备转换数据，`update()` 与 `backwardAdd()` 复用工作区存储。
 - 控制点梯度同时反传至多项式系数与分段时长。
@@ -71,7 +71,7 @@
 若全部控制点位于同一凸走廊内，对应的整段曲线也位于其中；速度和加速度控制点同样可以提供
 整段导数的保守界。
 
-![Bezier 细分与 MINVO 凸包](docs/images/convex_hull_basis_comparison.png)
+![Bezier 细分与凸包](docs/images/bezier_subdivision_depths.png)
 
 [转换指南](docs/convex_hull.md) · [数学推导](docs/convex_hull_basis_zh.md) ·
 [优化器示例](examples/convex_hull_optimizer.cpp)
@@ -227,7 +227,7 @@ int main()
 | --- | --- |
 | 平滑与总时长 | `energy_weight`、`duration_weight` |
 | 逐点避障、速度和加速度惩罚 | `integral` |
-| Bezier / MINVO 控制点约束 | `coefficient` |
+| Bezier 控制点约束 | `coefficient` |
 | 途经点、边界和额外时长代价 | `parameter` |
 | 跨多个采样点的耦合代价 | `sample` |
 | 决策坐标上的特殊正则项 | `decision` |

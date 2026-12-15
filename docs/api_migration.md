@@ -109,7 +109,10 @@ save an independent copy with `copyPolynomial()` for control-thread sampling.
 
 `update(poly, options)` is a convenience form that prepares only on a mismatch. The one-argument
 `update(poly)` requires matching prepared topology and does no allocation or cache lookup.
-`toBezier`, `toMINVO` and `fromPPoly(poly, options)` return owning updated workspaces.
+Drop the basis argument from `HullOptions{derivative_order, subdivision_depth}` and
+`powerToControlMatrix(degree)`. All conversions use Bezier controls.
+
+`toBezier` and `fromPPoly(poly, options)` return owning updated workspaces.
 `backward` returns or overwrites independent coefficient/duration partials; `backwardAdd` adds
 to matching outputs or a coefficient gradient view. The cache remains shared internally.
 

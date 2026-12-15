@@ -1,8 +1,7 @@
 # Convex-hull representations
 
-`SplineConvexHull.hpp` converts power-basis polynomials and their derivatives to Bezier or
-MINVO control points. Both support subdivision and coefficient/duration adjoints. Included
-MINVO bases cover degrees 0–7. The original curve is unchanged.
+`SplineConvexHull.hpp` converts power-basis polynomials and their derivatives to Bezier
+control points. Subdivision and coefficient/duration adjoints are supported. The original curve is unchanged.
 
 ## Prepare before solving
 
@@ -10,8 +9,7 @@ MINVO bases cover degrees 0–7. The original curve is unchanged.
 #include "SplineConvexHull.hpp"
 
 SplineTrajectory::ConvexHullWorkspace<3> hull;
-hull.prepare(spline.polynomial(), {SplineTrajectory::ConvexHullBasis::Bezier,
-                                  SplineTrajectory::Deriv::Pos, 2});
+hull.prepare(spline.polynomial(), {SplineTrajectory::Deriv::Pos, 2});
 Spline::CoefficientMatrix control_partials(hull.numPieces() * hull.controlsPerPiece(), 3);
 Spline::CoefficientMatrix coefficient_partials(spline.numSegments() * Spline::kCoefficientCount, 3);
 Eigen::VectorXd duration_partials(spline.numSegments());
@@ -30,11 +28,11 @@ and reuses storage. Prepare each cost's workspace before solving, as shown in th
 
 For occasional calls, `update(poly, options)` prepares when `matches(poly, options)` is false.
 It may allocate on first use or topology/options change. Matching repetitions reuse storage.
-`toBezier(poly, derivative, depth)`, `toMINVO(...)` and
+`toBezier(poly, derivative, depth)` and
 `ConvexHullWorkspace<D>::fromPPoly(poly, options)` return owning, already updated workspaces.
 Reuse a workspace for repeated evaluations.
 
-`HullOptions` contains `{basis, derivative_order, subdivision_depth}`, defaulting to Bezier,
+`HullOptions` contains `{derivative_order, subdivision_depth}`, defaulting to
 position and depth zero. Orders accept `Deriv` or integers via `DerivativeOrder`. Order must be
 between zero and the source degree; depth is in [0,16]. Each additional depth doubles the
 number of pieces and their storage. Use a separate workspace for each concurrent evaluation.
@@ -91,4 +89,4 @@ c_k by (k+r)!/k! c_(k+r) and reduces the degree by r. Subdivision composes this 
 an affine local-time transform. Its transpose propagates control partials; differentiating T's
 powers gives independent duration partials. The spline adjoint then accounts for interpolation.
 
-[Detailed derivation (中文)](convex_hull_basis_zh.md) · [MINVO provenance](../THIRD_PARTY_NOTICES.md)
+[Detailed derivation (中文)](convex_hull_basis_zh.md)

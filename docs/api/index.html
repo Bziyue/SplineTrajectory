@@ -1795,15 +1795,6 @@ ConvexHullWorkspace&lt;DIM&gt; toBezier(
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>ConvexHullWorkspace&lt;DIM&gt;</code></span></p>
 </section>
 
-<section class="api-entry" id="toMINVO" data-search-entry>
-<h4 data-entry-title><code>toMINVO(poly, derivative_order, subdivision_depth)</code><a class="anchor" href="#toMINVO" aria-label="Permalink / 固定链接">#</a></h4>
-<p class="api-description"><span data-lang="en" lang="en">Create an updated MINVO workspace. Arguments have the same meaning as toBezier().</span><span data-lang="zh" lang="zh-CN">创建已更新的 MINVO 工作区，参数含义与 toBezier() 相同。</span></p>
-<pre class="signature"><code>template&lt;int DIM, int MaxCoefficients&gt;
-ConvexHullWorkspace&lt;DIM&gt; toMINVO(
-    const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly,
-    DerivativeOrder derivative_order = Deriv::Pos, int subdivision_depth = 0);</code></pre>
-<p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>ConvexHullWorkspace&lt;DIM&gt;</code></span></p>
-</section>
 
 <section class="api-entry" id="hull-from-poly" data-search-entry>
 <h4 data-entry-title><code>ConvexHullWorkspace::fromPPoly(poly, options)</code><a class="anchor" href="#hull-from-poly" aria-label="Permalink / 固定链接">#</a></h4>
@@ -1813,7 +1804,7 @@ static ConvexHullWorkspace fromPPoly(
     const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, HullOptions options = {});</code></pre>
 <dl class="api-parameters">
 <dt><code>poly</code></dt><dd><span data-lang="en" lang="en">Source polynomial, with N segments and K coefficients per segment.</span><span data-lang="zh" lang="zh-CN">源多项式，含 N 段，每段 K 个系数。</span></dd>
-<dt><code>options</code></dt><dd><span data-lang="en" lang="en">Hull basis, derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">凸包基、导数阶数和细分深度。</span></dd>
+<dt><code>options</code></dt><dd><span data-lang="en" lang="en">Derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">导数阶数和细分深度。</span></dd>
 </dl>
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>ConvexHullWorkspace</code></span></p>
 </section>
@@ -1826,7 +1817,7 @@ template&lt;int MaxCoefficients&gt;
 void prepare(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, HullOptions options = {});</code></pre>
 <dl class="api-parameters">
 <dt><code>segments, coefficient_count</code></dt><dd><span data-lang="en" lang="en">N source segments and K coefficients per segment; alternatively pass poly.</span><span data-lang="zh" lang="zh-CN">源段数 N 与每段系数数 K，也可直接传 poly。</span></dd>
-<dt><code>options</code></dt><dd><span data-lang="en" lang="en">Hull basis, derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">凸包基、导数阶数和细分深度。</span></dd>
+<dt><code>options</code></dt><dd><span data-lang="en" lang="en">Derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">导数阶数和细分深度。</span></dd>
 </dl>
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>void</code></span></p>
 </section>
@@ -1849,15 +1840,15 @@ void update(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly);</code></pre>
 void update(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, HullOptions options);</code></pre>
 <dl class="api-parameters">
 <dt><code>poly</code></dt><dd><span data-lang="en" lang="en">Source polynomial, with N segments and K coefficients per segment.</span><span data-lang="zh" lang="zh-CN">源多项式，含 N 段，每段 K 个系数。</span></dd>
-<dt><code>options</code></dt><dd><span data-lang="en" lang="en">Hull basis, derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">凸包基、导数阶数和细分深度。</span></dd>
+<dt><code>options</code></dt><dd><span data-lang="en" lang="en">Derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">导数阶数和细分深度。</span></dd>
 </dl>
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>void</code></span></p>
 </section>
 
 <div class="table-scroll"><table><thead><tr><th><span data-lang="en" lang="en">API / options</span><span data-lang="zh" lang="zh-CN">接口 / 选项</span></th><th><span data-lang="en" lang="en">Return / meaning</span><span data-lang="zh" lang="zh-CN">返回 / 含义</span></th></tr></thead><tbody>
 <tr id="HullOptions" data-search-entry>
-<td><code>HullOptions {basis, derivative_order, subdivision_depth}</code></td>
-<td><span data-lang="en" lang="en">Default Bezier, position (0), depth 0. Derivative order is between 0 and source degree. MINVO result degree must be 0…7. Supported depth is 0…16; caller owns feasible memory/index bounds.</span><span data-lang="zh" lang="zh-CN">默认 Bezier、位置（0）、深度 0。导数阶在 0 到源次数之间；MINVO 结果次数须为 0…7。支持深度 0…16，调用方负责可用内存与索引范围。</span></td>
+<td><code>HullOptions {derivative_order, subdivision_depth}</code></td>
+<td><span data-lang="en" lang="en">Default Bezier, position (0), depth 0. Derivative order is between 0 and source degree. Supported depth is 0…16; caller owns feasible memory/index bounds.</span><span data-lang="zh" lang="zh-CN">默认 Bezier、位置（0）、深度 0。导数阶在 0 到源次数之间。支持深度 0…16，调用方负责可用内存与索引范围。</span></td>
 </tr>
 <tr id="hull-matches" data-search-entry>
 <td><code>isPrepared / isValid / matches(poly, options)</code></td>
@@ -1874,7 +1865,7 @@ int main() {
     Spline spline;
     if (const auto status = spline.update({1.2, 1.5}, waypoints, 0.0); !status) return 1;
     SplineTrajectory::ConvexHullWorkspace&lt;3&gt; hull;
-    hull.prepare(spline.polynomial(), {SplineTrajectory::ConvexHullBasis::Bezier, 0, 1});
+    hull.prepare(spline.polynomial(), {0, 1});
     hull.update(spline.polynomial());
 
     // L = 0.5 * ||controls||^2, dL/dControls = controls.
@@ -2017,12 +2008,12 @@ int main() {
 <td><span data-lang="en" lang="en">Topology sizes.</span><span data-lang="zh" lang="zh-CN">拓扑规模。</span></td>
 </tr>
 <tr id="hull-properties" data-search-entry>
-<td><code>basis / derivativeOrder / degree / sourceDegree / subdivisionDepth</code></td>
-<td><code>Basis / DerivativeOrder / integers</code></td>
+<td><code>derivativeOrder / degree / sourceDegree / subdivisionDepth</code></td>
+<td><code>DerivativeOrder / integers</code></td>
 <td><span data-lang="en" lang="en">DerivativeOrder supports .value() and equality. q is differentiated degree.</span><span data-lang="zh" lang="zh-CN">DerivativeOrder 支持 .value() 和相等比较；q 为求导后的次数。</span></td>
 </tr>
 <tr id="powerToControlMatrix" data-search-entry>
-<td><code>powerToControlMatrix(basis, degree)</code></td>
+<td><code>powerToControlMatrix(degree)</code></td>
 <td><code>Eigen::MatrixXd</code></td>
 <td><span data-lang="en" lang="en">Owning B with <span class="math" data-tex="\mathbf{b}=B\mathbf{a}"><span class="sr-only">b = B a</span><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="3.4023em" height="0.8004em" viewBox="-65.489637 -72.495578 33.895543 7.973848" style="vertical-align: -0.0502em" aria-hidden="true" focusable="false" fill="currentColor">
 <defs>
@@ -2235,7 +2226,7 @@ void backwardPieceTimesAdd(
 <article class="subsection">
 <h3 id="hull-demo"><span data-lang="en" lang="en">Bezier subdivision and convex bounds</span><span data-lang="zh" lang="zh-CN">Bezier 细分与凸包约束</span><a class="anchor" href="#hull-demo" aria-label="Permalink / 固定链接">#</a></h3>
 <div class="visual"><div class="visual-controls"><label for="hull-depth"><span data-lang="en" lang="en">Subdivision depth</span><span data-lang="zh" lang="zh-CN">细分深度</span></label><select id="hull-depth"><option>0</option><option selected>1</option><option>2</option><option>3</option></select><label class="checkbox"><input id="show-controls" type="checkbox" checked><span data-lang="en" lang="en">Control polygons</span><span data-lang="zh" lang="zh-CN">控制多边形</span></label><output id="hull-stats"></output></div><svg id="hull-plot" viewBox="0 0 800 320" role="img" aria-labelledby="hull-title"><title id="hull-title">Bezier convex bounds / Bezier 凸包约束</title></svg>
-<p class="caption"><span data-lang="en" lang="en">Dark line: one fixed quintic trajectory. Shading: convex hull of each child piece’s controls. Subdivision changes the bounds, not the curve. Control data comes from the C++ Bezier conversion; browser subdivision uses de Casteljau at 1/2. This figure does not compare MINVO.</span><span data-lang="zh" lang="zh-CN">深色线是固定五次轨迹；阴影是各子段控制点的凸包。细分改变包络，不改变轨迹。控制点来自 C++ Bezier 转换；浏览器采用 1/2 处 de Casteljau 细分。此图不作 MINVO 对比。</span></p>
+<p class="caption"><span data-lang="en" lang="en">Dark line: one fixed quintic trajectory. Shading: convex hull of each child piece’s controls. Subdivision changes the bounds, not the curve. Control data comes from the C++ Bezier conversion; browser subdivision uses de Casteljau at 1/2.</span><span data-lang="zh" lang="zh-CN">深色线是固定五次轨迹；阴影是各子段控制点的凸包。细分改变包络，不改变轨迹。控制点来自 C++ Bezier 转换；浏览器采用 1/2 处 de Casteljau 细分。</span></p>
 </div>
 <p class="note"><span data-lang="en" lang="en">If every position control of a piece is inside one convex corridor, the whole curve piece is inside it. Derivative controls give conservative velocity/acceleration bounds. Use trajectory collision checks for nonconvex ESDF free space, and evaluate the required constraints on the final trajectory.</span><span data-lang="zh" lang="zh-CN">若一段的全部位置控制点位于同一凸走廊，整段曲线就在走廊内。导数控制点可给出保守速度/加速度界。非凸 ESDF 自由空间采用轨迹碰撞检测，并在最终轨迹上检查所需约束。</span></p>
 </article>

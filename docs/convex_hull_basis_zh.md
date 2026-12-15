@@ -1,4 +1,4 @@
-# PPolyND 的 Bezier / MINVO 凸包表示与梯度
+# PPolyND 的 Bezier 凸包表示与梯度
 
 本文说明 `include/SplineConvexHull.hpp` 使用的数学变换、Bezier 细分、
 反向梯度以及它和 MINCO/SplineOptimizer 的连接方式。
@@ -38,7 +38,7 @@ $$
 
 `V_s` 每一行是一个 $D$ 维控制点。
 
-### 2.1 Bezier
+### Bezier
 
 对 $0\leq \ell\leq i\leq m$，
 
@@ -50,28 +50,9 @@ $$
 其余元素为零。这是升幂到 Bernstein 控制点的闭式变换，不需要求逆。
 Bernstein 基在 $[0,1]$ 上非负且和为一，因此曲线完全位于控制点凸包内。
 
-### 2.2 MINVO
-
-若官方 MINVO 基矩阵 $A_m$ 的每一行按降幂给出一个基函数，则在转换到
-$[0,1]$ 后，本实现使用
-
-$$
-B_m^\mathrm{mv}=A_m^{-T}J,
-$$
-
-其中 $J$ 负责把升幂顺序反转为降幂顺序。头文件中的常数由
-`minvo/src/solutions/solutionDeg0.mat` 到 `solutionDeg7.mat` 和官方
-`getA_MV.m` 的行顺序一次性生成。因而 MINVO 的固定双精度矩阵支持 0 到
-7 次多项式，
-覆盖本库的 cubic、quintic、septic 轨迹及它们的所有导数。
-
-运行时只做小型稠密矩阵乘法，不读取 MAT 文件，也不依赖 MATLAB、SciPy
-或动态矩阵求逆。
-
 ## 3. 任意层细分与共享转换核
 
-`subdivision_depth=s` 令每个源段产生 $L=2^s$ 个等长叶片。该操作现在同时
-支持 Bezier 和 MINVO。第 $\ell$ 个叶片对应
+`subdivision_depth=s` 令每个源段产生 $L=2^s$ 个等长叶片。第 $\ell$ 个叶片对应
 
 $$
 u=a_\ell+h v,\qquad
@@ -110,9 +91,9 @@ Q=K\hat C.
 $$
 
 这与 Bezier 的重复二分/de Casteljau 在数学上等价，但运行时不再建立
-细分树。由于 $B_m$ 可以是 Bezier 或 MINVO，MINVO 细分无需另一套算法。
+细分树。
 
-内部转换核是不可变共享对象，按“基、源系数数、导数阶、细分深度”缓存
+内部转换核是不可变共享对象，按“源系数个数、导数阶、细分深度”缓存
 $K$、$K^T$、下降阶乘和叶片起始比例。相同拓扑的多个表示或多个优化上下文
 复用同一份核。
 
@@ -200,9 +181,9 @@ const auto& ppoly = spline.polynomial();
 // 位置，每个原段二分 3 层，得到 8 个局部 Bezier 凸包。
 auto position = SplineTrajectory::toBezier(ppoly, 0, 3);
 
-// 速度的 MINVO 表示。导数次数可以取 0 到原多项式次数。
+// 速度的 Bezier 表示。导数次数可以取 0 到原多项式次数。
 // 第三个参数同样是任意细分深度。
-auto velocity = SplineTrajectory::toMINVO(ppoly, 1, 2);
+auto velocity = SplineTrajectory::toBezier(ppoly, 1, 2);
 
 for (int piece = 0; piece < position.numPieces(); ++piece)
 {
@@ -224,7 +205,7 @@ auto partial = position.backward(grad_controls);
 
 ```cpp
 SplineTrajectory::ConvexHullWorkspace<3> hull;
-hull.prepare(ppoly, {SplineTrajectory::ConvexHullBasis::MINVO, 1, 2});
+hull.prepare(ppoly, {1, 2});
 
 // 每次迭代：不改变 topology，不重新分配。
 hull.update(spline.polynomial());
@@ -263,5 +244,5 @@ Bezier 速度与加速度控制点边界、minimum-jerk 能量和总时长。运
 同一 piece 的全部控制点满足凸集约束时，整段曲线满足该约束。
 非凸 ESDF 自由空间采用轨迹碰撞检测来验证完整路径。
 
-[Bezier 细分图](images/bezier_subdivision_depths.png)与[MINVO 细分图](images/minvo_subdivision_depths.png)
+[Bezier 细分图](images/bezier_subdivision_depths.png)
 展示不同细分深度下的凸包收缩。
