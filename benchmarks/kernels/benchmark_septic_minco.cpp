@@ -278,10 +278,10 @@ void runSepticTest()
         {
             int start_dim = j * 3;
 
-            // 使用安全的数据填充方法
-            Eigen::MatrixXd head = Eigen::MatrixXd::Zero(3, 4), tail = Eigen::MatrixXd::Zero(3, 4);
+            // MINCO stores one column per endpoint derivative, starting with position.
+            Eigen::Matrix<double, 3, 4> head;
+            Eigen::Matrix<double, 3, 4> tail;
 
-            // 安全地填充头部边界条件（位置、速度、加速度）
             Eigen::Vector3d head_pos = make3DFromND(waypoints_mat.row(0).transpose(), start_dim);
             Eigen::Vector3d head_vel = make3DFromND(start_vel_eigen, start_dim);
             Eigen::Vector3d head_acc = make3DFromND(start_acc_eigen, start_dim);
@@ -336,10 +336,10 @@ void runSepticTest()
     {
         int start_dim = j * 3;
 
-        // 使用相同的安全数据填充方法
-        Eigen::MatrixXd head = Eigen::MatrixXd::Zero(3, 4), tail = Eigen::MatrixXd::Zero(3, 4);
+        // MINCO stores one column per endpoint derivative, starting with position.
+        Eigen::Matrix<double, 3, 4> head;
+        Eigen::Matrix<double, 3, 4> tail;
 
-        // 安全地填充头部边界条件（位置、速度、加速度）
         Eigen::Vector3d head_pos = make3DFromND(waypoints_mat.row(0).transpose(), start_dim);
         Eigen::Vector3d head_vel = make3DFromND(start_vel_eigen, start_dim);
         Eigen::Vector3d head_acc = make3DFromND(start_acc_eigen, start_dim);

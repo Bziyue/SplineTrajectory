@@ -29,7 +29,7 @@ public:
         {
             temp << uniformReal(gen), uniformReal(gen), uniformReal(gen);
             temp = (uBound - lBound) * temp + lBound;
-            route.col(i + 1) << temp;
+            route.col(i + 1).head<3>() = temp.matrix();
         }
         return route;
     }

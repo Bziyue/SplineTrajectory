@@ -89,11 +89,15 @@ public:
             spline_gradients_.setZero(n);
             if (const auto status = kernel_.update(spline_times_,all_points_,0.0,boundary_); !status) { throw std::runtime_error(status.message); }
         } else {
-            Eigen::Matrix<double,3,coefficients/2> head,tail;
-            head.col(0)=p.waypoints.row(0).transpose(); tail.col(0)=p.waypoints.row(n).transpose();
-            head.rightCols(coefficients/2-1)=p.start_derivatives.leftCols(coefficients/2-1);
-            tail.rightCols(coefficients/2-1)=p.end_derivatives.leftCols(coefficients/2-1);
-            kernel_.setConditions(head,tail,n);
+            constexpr int boundary_columns = coefficients / 2;
+            constexpr int derivative_columns = boundary_columns - 1;
+            Eigen::Matrix<double, 3, boundary_columns> head;
+            Eigen::Matrix<double, 3, boundary_columns> tail;
+            head.col(0) = p.waypoints.row(0).transpose();
+            tail.col(0) = p.waypoints.row(n).transpose();
+            head.template rightCols<derivative_columns>() = p.start_derivatives.leftCols<derivative_columns>();
+            tail.template rightCols<derivative_columns>() = p.end_derivatives.leftCols<derivative_columns>();
+            kernel_.setConditions(head, tail, n);
         }
     }
     double evaluate(const Eigen::VectorXd &x,Eigen::VectorXd &gradient) {

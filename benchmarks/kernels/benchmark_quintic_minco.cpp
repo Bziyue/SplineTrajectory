@@ -276,10 +276,10 @@ void runQuinticTest()
         {
             int start_dim = j * 3;
 
-            // 使用安全的数据填充方法
-            Eigen::MatrixXd head = Eigen::MatrixXd::Zero(3, 3), tail = Eigen::MatrixXd::Zero(3, 3);
+            // MINCO stores one column per endpoint derivative, starting with position.
+            Eigen::Matrix<double, 3, 3> head;
+            Eigen::Matrix<double, 3, 3> tail;
 
-            // 安全地填充头部边界条件（位置、速度、加速度）
             Eigen::Vector3d head_pos = make3DFromND(waypoints_mat.row(0).transpose(), start_dim);
             Eigen::Vector3d head_vel = make3DFromND(start_vel_eigen, start_dim);
             Eigen::Vector3d head_acc = make3DFromND(start_acc_eigen, start_dim);
@@ -330,8 +330,9 @@ void runQuinticTest()
     {
         int start_dim = j * 3;
 
-        // 使用相同的安全数据填充方法
-        Eigen::MatrixXd head = Eigen::MatrixXd::Zero(3, 3), tail = Eigen::MatrixXd::Zero(3, 3);
+        // Use the same fixed endpoint layout for the query benchmark.
+        Eigen::Matrix<double, 3, 3> head;
+        Eigen::Matrix<double, 3, 3> tail;
 
         Eigen::Vector3d head_pos = make3DFromND(waypoints_mat.row(0).transpose(), start_dim);
         Eigen::Vector3d head_vel = make3DFromND(start_vel_eigen, start_dim);
