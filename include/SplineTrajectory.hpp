@@ -4256,18 +4256,14 @@ namespace SplineTrajectory
                     const int left_row = segment * kDerivativesPerKnot;
                     const int right_row = left_row + kDerivativesPerKnot;
 
-                    // Apply the same Hermite map across coordinates, sharing the time multipliers.
-                    const RowVector g3 = coefficient_partials.row(coefficient_row + 3);
-                    const RowVector g4 = coefficient_partials.row(coefficient_row + 4);
-                    const RowVector g5 = coefficient_partials.row(coefficient_row + 5);
-                    const RowVector grad_v_left =
-                        (-6.0 * powers.h2_inv) * g3 + (8.0 * powers.h3_inv) * g4 - (3.0 * powers.h4_inv) * g5;
-                    const RowVector grad_a_left =
-                        (-1.5 * powers.h_inv) * g3 + (1.5 * powers.h2_inv) * g4 - (0.5 * powers.h3_inv) * g5;
-                    const RowVector grad_v_right =
-                        (-4.0 * powers.h2_inv) * g3 + (7.0 * powers.h3_inv) * g4 - (3.0 * powers.h4_inv) * g5;
-                    const RowVector grad_a_right =
-                        (0.5 * powers.h_inv) * g3 - powers.h2_inv * g4 + (0.5 * powers.h3_inv) * g5;
+                    // Normalize the three high-order seeds once in velocity units.
+                    const RowVector g3 = powers.h2_inv * coefficient_partials.row(coefficient_row + 3);
+                    const RowVector g4 = powers.h3_inv * coefficient_partials.row(coefficient_row + 4);
+                    const RowVector g5 = powers.h4_inv * coefficient_partials.row(coefficient_row + 5);
+                    const RowVector grad_v_left = -6.0 * g3 + 8.0 * g4 - 3.0 * g5;
+                    const RowVector grad_a_left = powers.h * (-1.5 * g3 + 1.5 * g4 - 0.5 * g5);
+                    const RowVector grad_v_right = -4.0 * g3 + 7.0 * g4 - 3.0 * g5;
+                    const RowVector grad_a_right = powers.h * (0.5 * g3 - g4 + 0.5 * g5);
 
                     adjoint_.row(left_row) += grad_v_left + coefficient_partials.row(coefficient_row + 1);
                     adjoint_.row(right_row) = grad_v_right;
@@ -4285,8 +4281,7 @@ namespace SplineTrajectory
                     const RowVector right_velocity = derivatives_.row(right_row);
                     const RowVector right_acceleration = derivatives_.row(right_row + 1);
 
-                    const RowVector point_partial =
-                        (10.0 * powers.h3_inv) * g3 - (15.0 * powers.h4_inv) * g4 + (6.0 * powers.h5_inv) * g5;
+                    const RowVector point_partial = powers.h_inv * (10.0 * g3 - 15.0 * g4 + 6.0 * g5);
                     gradient.addWaypoint(segment, coefficient_partials.row(coefficient_row) - point_partial);
                     gradient.waypoints.row(segment + 1) = point_partial;
 
@@ -4337,6 +4332,7 @@ namespace SplineTrajectory
             /** @brief Map endpoint derivatives to high-order Hermite coefficients with both positions fixed at zero.
              * @param segment Piece index. The adjoint buffer holds the endpoint derivatives or their corrections.
              * @return High-order coefficients in local physical seconds for refinement or the adjoint.
+             * @note Scale endpoint derivatives to velocity units before applying the unit-interval Hermite map.
              */
             EIGEN_ALWAYS_INLINE HighCoefficients zeroPositionHermite(int segment) const
             {
@@ -4345,15 +4341,15 @@ namespace SplineTrajectory
                 const int right_row = left_row + kDerivativesPerKnot;
                 const RowVector adjoint_v_left = adjoint_.row(left_row);
                 const RowVector adjoint_v_right = adjoint_.row(right_row);
-                const RowVector adjoint_a_left = adjoint_.row(left_row + 1);
-                const RowVector adjoint_a_right = adjoint_.row(right_row + 1);
+                const RowVector scaled_a_left = powers.h * adjoint_.row(left_row + 1);
+                const RowVector scaled_a_right = powers.h * adjoint_.row(right_row + 1);
                 HighCoefficients high;
-                high.c3 = (-6.0 * powers.h2_inv) * adjoint_v_left - (4.0 * powers.h2_inv) * adjoint_v_right -
-                          (1.5 * powers.h_inv) * adjoint_a_left + (0.5 * powers.h_inv) * adjoint_a_right;
-                high.c4 = (8.0 * powers.h3_inv) * adjoint_v_left + (7.0 * powers.h3_inv) * adjoint_v_right +
-                          (1.5 * powers.h2_inv) * adjoint_a_left - powers.h2_inv * adjoint_a_right;
-                high.c5 = (-3.0 * powers.h4_inv) * adjoint_v_left - (3.0 * powers.h4_inv) * adjoint_v_right -
-                          (0.5 * powers.h3_inv) * adjoint_a_left + (0.5 * powers.h3_inv) * adjoint_a_right;
+                high.c3 = powers.h2_inv * (-6.0 * adjoint_v_left - 4.0 * adjoint_v_right - 1.5 * scaled_a_left +
+                                           0.5 * scaled_a_right);
+                high.c4 = powers.h3_inv *
+                          (8.0 * adjoint_v_left + 7.0 * adjoint_v_right + 1.5 * scaled_a_left - scaled_a_right);
+                high.c5 = powers.h4_inv * (-3.0 * adjoint_v_left - 3.0 * adjoint_v_right - 0.5 * scaled_a_left +
+                                           0.5 * scaled_a_right);
 
                 return high;
             }
@@ -5145,25 +5141,20 @@ namespace SplineTrajectory
                     const int left_row = segment * kDerivativesPerKnot;
                     const int right_row = left_row + kDerivativesPerKnot;
 
-                    // Apply the same Hermite map across coordinates, sharing the time multipliers.
-                    const RowVector g4 = coefficient_partials.row(coefficient_row + 4);
-                    const RowVector g5 = coefficient_partials.row(coefficient_row + 5);
-                    const RowVector g6 = coefficient_partials.row(coefficient_row + 6);
-                    const RowVector g7 = coefficient_partials.row(coefficient_row + 7);
-                    const RowVector grad_v_left = (-20.0 * powers.h3_inv) * g4 + (45.0 * powers.h4_inv) * g5 -
-                                                  (36.0 * powers.h5_inv) * g6 + (10.0 * powers.h6_inv) * g7;
-                    const RowVector grad_a_left = (-5.0 * powers.h2_inv) * g4 + (10.0 * powers.h3_inv) * g5 -
-                                                  (7.5 * powers.h4_inv) * g6 + (2.0 * powers.h5_inv) * g7;
-                    const RowVector grad_j_left = (-(2.0 / 3.0) * powers.h_inv) * g4 + powers.h2_inv * g5 -
-                                                  ((2.0 / 3.0) * powers.h3_inv) * g6 +
-                                                  ((1.0 / 6.0) * powers.h4_inv) * g7;
-                    const RowVector grad_v_right = (-15.0 * powers.h3_inv) * g4 + (39.0 * powers.h4_inv) * g5 -
-                                                   (34.0 * powers.h5_inv) * g6 + (10.0 * powers.h6_inv) * g7;
-                    const RowVector grad_a_right = (2.5 * powers.h2_inv) * g4 - (7.0 * powers.h3_inv) * g5 +
-                                                   (6.5 * powers.h4_inv) * g6 - (2.0 * powers.h5_inv) * g7;
-                    const RowVector grad_j_right = (-(1.0 / 6.0) * powers.h_inv) * g4 +
-                                                   (0.5 * powers.h2_inv) * g5 - (0.5 * powers.h3_inv) * g6 +
-                                                   ((1.0 / 6.0) * powers.h4_inv) * g7;
+                    // Normalize the four high-order seeds once in velocity units.
+                    const double duration2 = powers.h * powers.h;
+                    const RowVector g4 = powers.h3_inv * coefficient_partials.row(coefficient_row + 4);
+                    const RowVector g5 = powers.h4_inv * coefficient_partials.row(coefficient_row + 5);
+                    const RowVector g6 = powers.h5_inv * coefficient_partials.row(coefficient_row + 6);
+                    const RowVector g7 = powers.h6_inv * coefficient_partials.row(coefficient_row + 7);
+                    const RowVector grad_v_left = -20.0 * g4 + 45.0 * g5 - 36.0 * g6 + 10.0 * g7;
+                    const RowVector grad_a_left = powers.h * (-5.0 * g4 + 10.0 * g5 - 7.5 * g6 + 2.0 * g7);
+                    const RowVector grad_j_left =
+                        duration2 * (-(2.0 / 3.0) * g4 + g5 - (2.0 / 3.0) * g6 + (1.0 / 6.0) * g7);
+                    const RowVector grad_v_right = -15.0 * g4 + 39.0 * g5 - 34.0 * g6 + 10.0 * g7;
+                    const RowVector grad_a_right = powers.h * (2.5 * g4 - 7.0 * g5 + 6.5 * g6 - 2.0 * g7);
+                    const RowVector grad_j_right =
+                        duration2 * (-(1.0 / 6.0) * g4 + 0.5 * g5 - 0.5 * g6 + (1.0 / 6.0) * g7);
 
                     adjoint_.row(left_row) += grad_v_left + coefficient_partials.row(coefficient_row + 1);
                     adjoint_.row(right_row) = grad_v_right;
@@ -5185,8 +5176,8 @@ namespace SplineTrajectory
                     const auto right_acceleration = derivatives_.row(right_row + 1);
                     const auto right_jerk = derivatives_.row(right_row + 2);
 
-                    const RowVector point_partial = (35.0 * powers.h4_inv) * g4 - (84.0 * powers.h5_inv) * g5 +
-                                                    (70.0 * powers.h6_inv) * g6 - (20.0 * powers.h7_inv) * g7;
+                    const RowVector point_partial =
+                        powers.h_inv * (35.0 * g4 - 84.0 * g5 + 70.0 * g6 - 20.0 * g7);
                     gradient.addWaypoint(segment, coefficient_partials.row(coefficient_row) - point_partial);
                     gradient.waypoints.row(segment + 1) = point_partial;
 
@@ -5242,34 +5233,33 @@ namespace SplineTrajectory
             /** @brief Map endpoint derivatives to high-order Hermite coefficients with both positions fixed at zero.
              * @param segment Piece index. The adjoint buffer holds the endpoint derivatives or their corrections.
              * @return High-order coefficients in local physical seconds for refinement or the adjoint.
+             * @note Scale endpoint derivatives to velocity units before applying the unit-interval Hermite map.
              */
             EIGEN_ALWAYS_INLINE HighCoefficients zeroPositionHermite(int segment) const
             {
                 const auto &powers = time_powers_[segment];
                 const int left_row = segment * kDerivativesPerKnot;
                 const int right_row = left_row + kDerivativesPerKnot;
+                const double duration2 = powers.h * powers.h;
                 const RowVector adjoint_v_left = adjoint_.row(left_row);
                 const RowVector adjoint_v_right = adjoint_.row(right_row);
-                const RowVector adjoint_a_left = adjoint_.row(left_row + 1);
-                const RowVector adjoint_a_right = adjoint_.row(right_row + 1);
-                const RowVector adjoint_j_left = adjoint_.row(left_row + 2);
-                const RowVector adjoint_j_right = adjoint_.row(right_row + 2);
+                const RowVector scaled_a_left = powers.h * adjoint_.row(left_row + 1);
+                const RowVector scaled_a_right = powers.h * adjoint_.row(right_row + 1);
+                const RowVector scaled_j_left = duration2 * adjoint_.row(left_row + 2);
+                const RowVector scaled_j_right = duration2 * adjoint_.row(right_row + 2);
                 HighCoefficients high;
-                high.c4 = (-20.0 * powers.h3_inv) * adjoint_v_left - (15.0 * powers.h3_inv) * adjoint_v_right -
-                          (5.0 * powers.h2_inv) * adjoint_a_left + (2.5 * powers.h2_inv) * adjoint_a_right -
-                          ((2.0 / 3.0) * powers.h_inv) * adjoint_j_left -
-                          ((1.0 / 6.0) * powers.h_inv) * adjoint_j_right;
-                high.c5 = (45.0 * powers.h4_inv) * adjoint_v_left + (39.0 * powers.h4_inv) * adjoint_v_right +
-                          (10.0 * powers.h3_inv) * adjoint_a_left - (7.0 * powers.h3_inv) * adjoint_a_right +
-                          powers.h2_inv * adjoint_j_left + (0.5 * powers.h2_inv) * adjoint_j_right;
-                high.c6 = (-36.0 * powers.h5_inv) * adjoint_v_left - (34.0 * powers.h5_inv) * adjoint_v_right -
-                          (7.5 * powers.h4_inv) * adjoint_a_left + (6.5 * powers.h4_inv) * adjoint_a_right -
-                          ((2.0 / 3.0) * powers.h3_inv) * adjoint_j_left -
-                          (0.5 * powers.h3_inv) * adjoint_j_right;
-                high.c7 = (10.0 * powers.h6_inv) * adjoint_v_left + (10.0 * powers.h6_inv) * adjoint_v_right +
-                          (2.0 * powers.h5_inv) * adjoint_a_left - (2.0 * powers.h5_inv) * adjoint_a_right +
-                          ((1.0 / 6.0) * powers.h4_inv) * adjoint_j_left +
-                          ((1.0 / 6.0) * powers.h4_inv) * adjoint_j_right;
+                high.c4 = powers.h3_inv *
+                          (-20.0 * adjoint_v_left - 15.0 * adjoint_v_right - 5.0 * scaled_a_left +
+                           2.5 * scaled_a_right - (2.0 / 3.0) * scaled_j_left - (1.0 / 6.0) * scaled_j_right);
+                high.c5 =
+                    powers.h4_inv * (45.0 * adjoint_v_left + 39.0 * adjoint_v_right + 10.0 * scaled_a_left -
+                                     7.0 * scaled_a_right + scaled_j_left + 0.5 * scaled_j_right);
+                high.c6 =
+                    powers.h5_inv * (-36.0 * adjoint_v_left - 34.0 * adjoint_v_right - 7.5 * scaled_a_left +
+                                     6.5 * scaled_a_right - (2.0 / 3.0) * scaled_j_left - 0.5 * scaled_j_right);
+                high.c7 = powers.h6_inv *
+                          (10.0 * adjoint_v_left + 10.0 * adjoint_v_right + 2.0 * scaled_a_left -
+                           2.0 * scaled_a_right + (1.0 / 6.0) * scaled_j_left + (1.0 / 6.0) * scaled_j_right);
 
                 return high;
             }

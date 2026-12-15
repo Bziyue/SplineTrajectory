@@ -150,6 +150,36 @@ namespace
         };
         checkGradient(spline.energyGradient());
         checkGradient(spline.backward(spline.energyCoefficientPartials(), spline.energyDurationPartials()));
+
+        // Weighted velocity jumps vanish at every internal knot. Include the terminal
+        // velocity with unit weight, so its clamped partial is the only surviving term.
+        typename Spline::CoefficientMatrix partials =
+            Spline::CoefficientMatrix::Zero(durations.size() * Spline::kCoefficientCount, 3);
+        Eigen::VectorXd time_partials(durations.size());
+        double previous_weight = 0.0;
+        for (std::size_t segment = 0; segment < durations.size(); ++segment)
+        {
+            const double weight = segment % 2 == 0 ? -1.0 : 1.0;
+            const int base = static_cast<int>(segment) * Spline::kCoefficientCount;
+            double power = 1.0;
+            for (int order = 1; order <= Degree; ++order)
+            {
+                partials(base + order, 0) = weight * order * power;
+                power *= durations[segment];
+            }
+            partials(base + 1, 0) -= previous_weight;
+            const double acceleration = kOrder * (kOrder - 1) * std::pow(knots[segment + 1], kOrder - 2);
+            time_partials(segment) = weight * acceleration;
+            previous_weight = weight;
+        }
+
+        const auto velocity_gradient = spline.backward(partials, time_partials);
+        constexpr double kTolerance = 1e-8;
+        require(velocity_gradient.waypoints.norm() < kTolerance, "Velocity jump waypoint gradient");
+        require(velocity_gradient.durations.norm() < kTolerance, "Velocity jump duration gradient");
+        require(velocity_gradient.boundary.start.v.norm() < kTolerance, "Initial velocity gradient");
+        require(velocity_gradient.boundary.end.v.isApprox(Eigen::Vector3d::UnitX(), kTolerance),
+                "Terminal velocity gradient");
     }
 
     /** @brief Distinguish adjacent and separated short pieces at the same duration ratio.
