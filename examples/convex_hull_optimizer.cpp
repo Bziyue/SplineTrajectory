@@ -1,4 +1,5 @@
 #include <stdexcept>
+#include <vector>
 #include "SplineConvexHull.hpp"
 #include "support/Penalties.hpp"
 
@@ -10,6 +11,7 @@ struct HullCost
     using Matrix = example::Spline::CoefficientMatrix;
     std::array<SplineTrajectory::ConvexHullWorkspace<2>, 3> hulls;
     std::array<Matrix, 3> control_gradients;
+    std::vector<int> active_pieces;
     std::array<example::Box, 3> boxes = example::corridor();
 
     void prepare(const example::Spline::Polynomial &polynomial)
@@ -18,6 +20,7 @@ struct HullCost
         {
             auto &hull = hulls[derivative];
             hull.prepare(polynomial, {derivative, 1});
+            active_pieces.reserve(hull.numPieces());
             control_gradients[derivative].resize(hull.numPieces() * hull.controlsPerPiece(), 2);
         }
     }
@@ -31,24 +34,30 @@ struct HullCost
             auto &hull = hulls[derivative];
             auto &partials = control_gradients[derivative];
             hull.update(state.polynomial);
-            partials.setZero();
+            active_pieces.clear();
             for (int piece = 0; piece < hull.numPieces(); ++piece)
             {
                 const auto p = hull.piece(piece);
                 const auto controls = p.controls();
                 auto piece_partials = partials.middleRows(controls.startRow(), controls.rows());
                 const auto &box = boxes[p.info().source_segment];
+                bool active = false;
                 for (Eigen::Index local = 0; local < controls.rows(); ++local)
                 {
                     const example::Vector value = controls.row(local).transpose();
                     example::Vector partial = example::Vector::Zero();
                     cost += derivative == 0 ? box.penalty(value, 5000.0, partial)
                         : example::normPenalty(value, derivative == 1 ? 2.5 : 4.0, 100.0, partial);
+                    active = active || !partial.isZero(0.0);
                     piece_partials.row(local) = partial.transpose();
+                }
+                if (active)
+                {
+                    active_pieces.push_back(piece);
                 }
             }
             // Include explicit duration partials from conversion, in addition to coefficient partials.
-            hull.backwardAdd(partials, gradient);
+            hull.backwardActiveAdd(partials, active_pieces, gradient);
         }
         return cost;
     }

@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -706,6 +707,72 @@ namespace SplineTrajectory
             accumulateControlGradients(control_gradients, coefficient_gradients, duration_gradients);
         }
 
+        /** @brief Add only the selected leaves' contributions to a coefficient-stage gradient view.
+         * @param control_gradients Full piece-major storage. Inactive rows are never read.
+         * @param active_pieces Strictly increasing, valid piece indices. An empty list adds nothing.
+         * @param[in,out] output Preallocated source coefficient and duration partials.
+         */
+        template <class GradientView>
+        void backwardActiveAdd(const CoefficientMatrix &control_gradients,
+                               const std::vector<int> &active_pieces, GradientView &output)
+        {
+            backwardActiveAdd(control_gradients, active_pieces, output.coefficients, output.durations);
+        }
+
+        /** @brief Pull back only active pieces, grouping consecutive leaves of the same source segment.
+         * @param control_gradients Full piece-major storage. Only selected rows must contain finite partials.
+         * @param active_pieces Strictly increasing, valid piece indices. An empty list adds nothing.
+         * @param[in,out] coefficient_gradients Preallocated source coefficient partials.
+         * @param[in,out] duration_gradients Direct source duration partials at fixed coefficients.
+         * @pre Same workspace, output shape and non-aliasing requirements as backwardAdd().
+         */
+        void backwardActiveAdd(const CoefficientMatrix &control_gradients,
+                               const std::vector<int> &active_pieces,
+                               Eigen::Ref<CoefficientMatrix> coefficient_gradients,
+                               Eigen::Ref<Eigen::VectorXd> duration_gradients)
+        {
+            assert(isValid());
+            assert(control_gradients.rows() == controls_.rows());
+            assert(coefficient_gradients.rows() == num_source_segments_ * kernel_->source_num_coeffs);
+            assert(duration_gradients.size() == num_source_segments_);
+            if (active_pieces.empty())
+            {
+                return;
+            }
+            assert(active_pieces.front() >= 0 && active_pieces.back() < numPieces());
+            assert(std::adjacent_find(active_pieces.begin(), active_pieces.end(), std::greater_equal<int>()) ==
+                   active_pieces.end());
+            if (active_pieces.size() == pieces_.size())
+            {
+                accumulateControlGradients(control_gradients, coefficient_gradients, duration_gradients);
+                return;
+            }
+
+            const int count = controlsPerPiece();
+            const int leaves = piecesPerSegment();
+            dispatchControlCount(
+                [&](auto width)
+                {
+                    auto next = active_pieces.begin();
+                    while (next != active_pieces.end())
+                    {
+                        const int first = *next++;
+                        const int segment = first / leaves;
+                        const int limit = (segment + 1) * leaves;
+                        int end = first + 1;
+                        while (next != active_pieces.end() && end < limit && *next == end)
+                        {
+                            ++end;
+                            ++next;
+                        }
+                        const auto rows = control_gradients.middleRows(first * count, (end - first) * count);
+                        const int offset = (first - segment * leaves) * count;
+                        backwardRange<decltype(width)::value>(segment, offset, rows, coefficient_gradients,
+                                                              duration_gradients);
+                    }
+                });
+        }
+
         /** @brief Add gradients of piece start times and durations to independent
          * source durations and the common trajectory start time.
          * @param piece_start_gradients Finite partials, one per hull piece, per second.
@@ -766,51 +833,69 @@ namespace SplineTrajectory
         std::vector<PieceInfo> pieces_;
         std::shared_ptr<const detail::ConvexHullKernel> kernel_;
 
-        /** @brief Pull one segment's control partials back through the cached transpose.
-         * @tparam Count Number of controls in each leaf of a supported small polynomial.
+        /** @brief Apply the transpose to a contiguous range of one segment's leaves.
+         * @tparam Count Controls per leaf, or Eigen::Dynamic for large polynomials.
          * @param segment Source polynomial index.
-         * @param partials Borrowed control partials of all leaves of this segment.
+         * @param first_row Offset in the stacked transform for this segment.
+         * @param partials Borrowed rows of control partials.
          * @param[in,out] coefficient_gradients Physical coefficient partials in ascending powers.
-         * @param[in,out] duration_gradients Direct physical duration partials at fixed coefficients.
+         * @param[in,out] duration_gradients Physical duration partials at fixed coefficients.
          */
         template <int Count, class Partials>
-        void backwardFixed(int segment, const Partials &partials,
+        void backwardRange(int segment, int first_row, const Partials &partials,
                            Eigen::Ref<CoefficientMatrix> coefficient_gradients,
                            Eigen::Ref<Eigen::VectorXd> duration_gradients) const
         {
-            // Each contiguous column contains all the weights for a single control.
-            const auto &adjoint = kernel_->control_adjoint;
-            Eigen::Matrix<double, Count, DIM> normalized = Eigen::Matrix<double, Count, DIM>::Zero();
-            for (Eigen::Index row = 0; row < partials.rows(); ++row)
-            {
-                const auto weights = adjoint.col(row).template head<Count>();
-                normalized.noalias() += weights * partials.row(row);
-            }
-
-            // The coefficient for power k includes T^k. Its direct duration derivative is k/T times its value.
+            const int count = Count == Eigen::Dynamic ? controlsPerPiece() : Count;
             const int base = segment * kernel_->source_num_coeffs + kernel_->derivative_order;
             const double duration_s = source_durations_(segment);
-            double duration_partial = 0.0;
-            for (int power = 0; power < Count; ++power)
+            double time_partial = 0.0;
+            const auto add_power = [&](int power, const auto &partial)
             {
-                coefficient_gradients.row(base + power) +=
-                    coefficient_scales_(segment, power) * normalized.row(power);
+                coefficient_gradients.row(base + power) += coefficient_scales_(segment, power) * partial;
                 if (power > 0)
                 {
-                    const auto value = normalized_derivative_.row(segment * Count + power);
-                    duration_partial +=
-                        (static_cast<double>(power) / duration_s) * normalized.row(power).dot(value);
+                    // The normalized coefficient for power k includes a factor T^k.
+                    const auto value = normalized_derivative_.row(segment * count + power);
+                    time_partial += (static_cast<double>(power) / duration_s) * partial.dot(value);
+                }
+            };
+
+            if constexpr (Count == Eigen::Dynamic)
+            {
+                const auto &transform = kernel_->stacked_power_to_control;
+                for (int power = 0; power < count; ++power)
+                {
+                    RowVector partial = RowVector::Zero();
+                    // Only the first leaf has structural zeros above the diagonal.
+                    for (Eigen::Index row = std::max(0, power - first_row); row < partials.rows(); ++row)
+                    {
+                        partial += transform(first_row + row, power) * partials.row(row);
+                    }
+                    add_power(power, partial);
                 }
             }
-            duration_gradients(segment) += duration_partial;
+            else
+            {
+                const auto &adjoint = kernel_->control_adjoint;
+                Eigen::Matrix<double, Count, DIM> normalized = Eigen::Matrix<double, Count, DIM>::Zero();
+                for (Eigen::Index row = 0; row < partials.rows(); ++row)
+                {
+                    const auto weights = adjoint.col(first_row + row).template head<Count>();
+                    normalized.noalias() += weights * partials.row(row);
+                }
+                for (int power = 0; power < Count; ++power)
+                {
+                    add_power(power, normalized.row(power));
+                }
+            }
+            duration_gradients(segment) += time_partial;
         }
 
-        /** @brief Accumulate the hull adjoint using caller-validated shapes and finite partials.
+        /** @brief Accumulate the dense hull adjoint with one dispatch for all segments.
          * @param control_gradients Borrowed piece-major input partials.
          * @param[in,out] coefficient_gradients Additive local physical-time coefficient partials.
          * @param[in,out] duration_gradients Additive duration partials at fixed source coefficients.
-         * @pre The workspace is valid and all arithmetic stays within the caller's working range.
-         * @note Reads cached scales and normalized coefficients. No allocation occurs and buffers must not alias.
          */
         void accumulateControlGradients(const CoefficientMatrix &control_gradients,
                                         Eigen::Ref<CoefficientMatrix> coefficient_gradients,
@@ -819,58 +904,17 @@ namespace SplineTrajectory
             assert(control_gradients.rows() == controls_.rows());
             assert(coefficient_gradients.rows() == num_source_segments_ * kernel_->source_num_coeffs);
             assert(duration_gradients.size() == num_source_segments_);
-            const int count = controlsPerPiece();
-            const int rows_per_segment = count * kernel_->leaves_per_segment;
-            if (count <= detail::ConvexHullKernel::kMaxFixedControls)
-            {
-                dispatchControlCount(
-                    [&](auto width)
-                    {
-                        constexpr int controls = decltype(width)::value;
-                        if constexpr (controls != Eigen::Dynamic)
-                        {
-                            for (int segment = 0; segment < num_source_segments_; ++segment)
-                            {
-                                const auto partials =
-                                    control_gradients.middleRows(segment * rows_per_segment, rows_per_segment);
-                                backwardFixed<controls>(segment, partials, coefficient_gradients,
-                                                        duration_gradients);
-                            }
-                        }
-                    });
-                return;
-            }
-
-            const auto &transform = kernel_->stacked_power_to_control;
-            for (int segment = 0; segment < num_source_segments_; ++segment)
-            {
-                const auto partials =
-                    control_gradients.middleRows(segment * rows_per_segment, rows_per_segment);
-                const int base = segment * kernel_->source_num_coeffs + kernel_->derivative_order;
-                const double duration_s = source_durations_(segment);
-
-                // Read columns of the forward transform to apply its transpose without a second matrix.
-                double time_partial = 0.0;
-                for (int power = 0; power < count; ++power)
+            const int rows = controlsPerPiece() * piecesPerSegment();
+            dispatchControlCount(
+                [&](auto width)
                 {
-                    RowVector normalized_partial = RowVector::Zero();
-                    // The first leaf starts at zero. Powers above its control index have zero weight.
-                    for (int row = power; row < rows_per_segment; ++row)
+                    for (int segment = 0; segment < num_source_segments_; ++segment)
                     {
-                        normalized_partial += transform(row, power) * partials.row(row);
+                        const auto partials = control_gradients.middleRows(segment * rows, rows);
+                        backwardRange<decltype(width)::value>(segment, 0, partials, coefficient_gradients,
+                                                              duration_gradients);
                     }
-
-                    coefficient_gradients.row(base + power) +=
-                        coefficient_scales_(segment, power) * normalized_partial;
-                    if (power > 0)
-                    {
-                        const auto normalized = normalized_derivative_.row(segment * count + power);
-                        time_partial +=
-                            (static_cast<double>(power) / duration_s) * normalized_partial.dot(normalized);
-                    }
-                }
-                duration_gradients(segment) += time_partial;
-            }
+                });
         }
 
         /** @brief Select a compile-time width for cubic through septic splines and their derivatives.

@@ -356,6 +356,40 @@ void checkBezierDimensions()
     }
 }
 
+/** @brief Compare active leaves against dense adjoints with zeros on skipped rows. */
+void checkActivePieces()
+{
+    const std::vector<std::vector<int>> selections{
+        {}, {0}, {1, 2, 3, 4, 7, 9}, {2, 3, 8, 11}, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}};
+    for (int count : {4, 8, 11})
+    {
+        const Matrix coefficients = Matrix::Random(3 * count, 3);
+        const auto polynomial = makePolynomial({0.8, 1.2, 0.5}, coefficients, count);
+        auto hull = SplineTrajectory::toBezier(polynomial, 1, 2);
+        const Matrix partials = Matrix::Random(hull.controls().rows(), 3);
+        for (const auto &active : selections)
+        {
+            Matrix dense = Matrix::Zero(partials.rows(), 3);
+            for (int piece : active)
+            {
+                const int rows = hull.controlsPerPiece();
+                dense.middleRows(piece * rows, rows) = partials.middleRows(piece * rows, rows);
+            }
+            const auto reference = hull.backward(dense);
+            Hull::BackwardResult result{Matrix::Ones(3 * count, 3), Eigen::VectorXd::Ones(3)};
+            allocation_test::begin();
+            Eigen::internal::set_is_malloc_allowed(false);
+            hull.backwardActiveAdd(partials, active, result);
+            Eigen::internal::set_is_malloc_allowed(true);
+            require(allocation_test::end() == 0, "Active adjoint allocated memory");
+            require(result.coefficients.isApprox((reference.coefficients.array() + 1.0).matrix(), 1e-12),
+                    "Active coefficient partials differ from the masked dense adjoint");
+            require(result.durations.isApprox((reference.durations.array() + 1.0).matrix(), 1e-12),
+                    "Active duration partials differ from the masked dense adjoint");
+        }
+    }
+}
+
 void checkFixedTopologyEigenAllocationFree()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -451,6 +485,7 @@ int main()
             7, 1, generator);
         checkWorkspaceAndPieceTimeAdjoint(generator);
         checkUpdateWithOptions();
+        checkActivePieces();
         checkFixedTopologyEigenAllocationFree();
         checkBezierDimensions<1>();
         checkBezierDimensions<2>();

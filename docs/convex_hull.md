@@ -59,6 +59,12 @@ Piece views refer to the last update and remain valid until the workspace change
 | `backward(control_partials, coefficient_partials, duration_partials)` | Overwrites owning outputs; matching sizes reuse storage |
 | `backwardAdd(control_partials, coefficient_partials, duration_partials)` | Adds to matching preallocated outputs; no resizing or clearing |
 | `backwardAdd(control_partials, gradient_view)` | Adds directly to a coefficient-stage gradient view |
+| `backwardActiveAdd(control_partials, active_pieces, gradient_view)` | Reads only selected leaves and adds their partials |
+
+For sparse costs, reserve the list once and collect the strictly increasing zero-based indices
+of leaves with nonzero derivatives. Pass the full control-partial matrix. Skipped rows need
+no initialization. An empty list adds nothing. The overload taking separate coefficient and
+duration outputs follows the same rules. Use the dense path when most pieces contribute.
 
 `spline.backward(gC, gT)` maps both coefficient and independent duration partials through
 interpolation to waypoint, boundary and duration gradients.
