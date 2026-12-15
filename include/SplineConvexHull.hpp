@@ -63,7 +63,9 @@ namespace SplineTrajectory
             int degree = 0;
             int subdivision_depth = 0;
             int leaves_per_segment = 1;
+            static constexpr int kMaxFixedControls = 8;
             Eigen::MatrixXd stacked_power_to_control;
+            Eigen::MatrixXd control_adjoint;
             Eigen::VectorXd derivative_factors;
             Eigen::VectorXd leaf_begin_fractions;
         };
@@ -218,6 +220,12 @@ namespace SplineTrajectory
                 else
                 {
                     buildSubdivisions(*kernel, basis_matrix);
+                }
+
+                // Pack the transpose once per shared topology. Larger polynomials use the original columns.
+                if (control_count <= ConvexHullKernel::kMaxFixedControls)
+                {
+                    kernel->control_adjoint = kernel->stacked_power_to_control.transpose();
                 }
 
                 for (int power = 0; power <= degree; ++power)
@@ -758,6 +766,47 @@ namespace SplineTrajectory
         std::vector<PieceInfo> pieces_;
         std::shared_ptr<const detail::ConvexHullKernel> kernel_;
 
+        /** @brief Pull one segment's control partials back through the cached transpose.
+         * @tparam Count Number of controls in each leaf of a supported small polynomial.
+         * @param segment Source polynomial index.
+         * @param partials Borrowed control partials of all leaves of this segment.
+         * @param[in,out] coefficient_gradients Physical coefficient partials in ascending powers.
+         * @param[in,out] duration_gradients Direct physical duration partials at fixed coefficients.
+         */
+        template <int Count, class Partials>
+        void backwardFixed(int segment, const Partials &partials,
+                           Eigen::Ref<CoefficientMatrix> coefficient_gradients,
+                           Eigen::Ref<Eigen::VectorXd> duration_gradients) const
+        {
+            // Each contiguous column contains all the weights for a single control.
+            const auto &adjoint = kernel_->control_adjoint;
+            Eigen::Matrix<double, Count, DIM> normalized = Eigen::Matrix<double, Count, DIM>::Zero();
+            for (int axis = 0; axis < DIM; ++axis)
+            {
+                for (Eigen::Index row = 0; row < partials.rows(); ++row)
+                {
+                    normalized.col(axis) += adjoint.col(row).template head<Count>() * partials(row, axis);
+                }
+            }
+
+            // The coefficient for power k includes T^k. Its direct duration derivative is k/T times its value.
+            const int base = segment * kernel_->source_num_coeffs + kernel_->derivative_order;
+            const double duration_s = source_durations_(segment);
+            double duration_partial = 0.0;
+            for (int power = 0; power < Count; ++power)
+            {
+                coefficient_gradients.row(base + power) +=
+                    coefficient_scales_(segment, power) * normalized.row(power);
+                if (power > 0)
+                {
+                    const auto value = normalized_derivative_.row(segment * Count + power);
+                    duration_partial +=
+                        (static_cast<double>(power) / duration_s) * normalized.row(power).dot(value);
+                }
+            }
+            duration_gradients(segment) += duration_partial;
+        }
+
         /** @brief Accumulate the hull adjoint using caller-validated shapes and finite partials.
          * @param control_gradients Borrowed piece-major input partials.
          * @param[in,out] coefficient_gradients Additive local physical-time coefficient partials.
@@ -774,6 +823,26 @@ namespace SplineTrajectory
             assert(duration_gradients.size() == num_source_segments_);
             const int count = controlsPerPiece();
             const int rows_per_segment = count * kernel_->leaves_per_segment;
+            if (count <= detail::ConvexHullKernel::kMaxFixedControls)
+            {
+                dispatchControlCount(
+                    [&](auto width)
+                    {
+                        constexpr int controls = decltype(width)::value;
+                        if constexpr (controls != Eigen::Dynamic)
+                        {
+                            for (int segment = 0; segment < num_source_segments_; ++segment)
+                            {
+                                const auto partials =
+                                    control_gradients.middleRows(segment * rows_per_segment, rows_per_segment);
+                                backwardFixed<controls>(segment, partials, coefficient_gradients,
+                                                        duration_gradients);
+                            }
+                        }
+                    });
+                return;
+            }
+
             const auto &transform = kernel_->stacked_power_to_control;
             for (int segment = 0; segment < num_source_segments_; ++segment)
             {
