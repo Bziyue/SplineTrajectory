@@ -595,6 +595,64 @@ void checkActiveKinematics()
     }
 }
 
+/** @brief Compare a pruned half-space traversal with every leaf on the original mesh. */
+void checkCertifiedLeaves()
+{
+    SplineTrajectory::BezierConstraintWorkspace<3> workspace;
+    for (int count : {4, 8, 11})
+    {
+        for (int order : {0, 1, 2})
+        {
+            // Each derivative is a line. One segment is feasible, one straddles the bound, one violates it.
+            Matrix coefficients = Matrix::Zero(3 * count, 3);
+            for (int segment = 0; segment < 3; ++segment)
+            {
+                coefficients(segment * count + order, 0) = segment - 1.5;
+                coefficients(segment * count + order + 1, 0) = 1.0 / (order + 1);
+            }
+            const auto polynomial = makePolynomial({0.7, 1.0, 1.3}, coefficients, count);
+            for (int depth : {0, 1, 4})
+            {
+                require(bool(workspace.prepare(polynomial, {order, depth})), "Prepare constraint traversal");
+                auto dense = SplineTrajectory::toBezier(polynomial, order, depth);
+                std::vector<bool> visited(dense.numPieces());
+                int previous = -1;
+                const auto inside = [](int, const Matrix &controls)
+                {
+                    return controls.col(0).maxCoeff() < -1e-12;
+                };
+                const auto visit = [&](int piece, const Matrix &controls)
+                {
+                    require(previous < piece, "Leaves must retain their original order");
+                    require(controls.isApprox(dense.pieceControls(piece), 1e-12), "Leaf value changed");
+                    visited[piece] = true;
+                    previous = piece;
+                };
+
+                allocation_test::begin();
+                Eigen::internal::set_is_malloc_allowed(false);
+                workspace.visitLeaves(polynomial, inside, visit);
+                Eigen::internal::set_is_malloc_allowed(true);
+                require(allocation_test::end() == 0, "Constraint traversal allocated memory");
+                for (int piece = 0; piece < dense.numPieces(); ++piece)
+                {
+                    if (!visited[piece])
+                    {
+                        require(dense.pieceControls(piece).col(0).maxCoeff() < 0.0, "Pruned an unsafe leaf");
+                    }
+                }
+                require(visited.front() == (depth == 0), "Feasible root was not pruned");
+                require(visited.back(), "Unresolved segment was pruned");
+                if (depth > 1)
+                {
+                    require(!visited[dense.piecesPerSegment()], "Failed to prune an interior branch");
+                }
+            }
+            require(!workspace.prepare(polynomial, {order, -1}), "Reject negative traversal depth");
+        }
+    }
+}
+
 void checkFixedTopologyEigenAllocationFree()
 {
     using Spline = SplineTrajectory::QuinticSplineND<3>;
@@ -692,6 +750,7 @@ int main()
         checkUpdateWithOptions();
         checkActivePieces();
         checkActiveKinematics();
+        checkCertifiedLeaves();
         checkJointKinematics();
         checkNumericalRange();
         checkResourceLimits();

@@ -899,6 +899,8 @@ namespace SplineTrajectory
         // Joint integration reuses the same transpose on prefixes of source segments.
         template <int>
         friend class BezierKinematicsWorkspace;
+        template <int>
+        friend class BezierConstraintWorkspace;
 
         int num_source_segments_{0};
         bool initialized_{false};
@@ -1024,6 +1026,25 @@ namespace SplineTrajectory
             }
         }
 
+        /** @brief Apply one fixed-size Bezier restriction to normalized powers.
+         * @param transform Stacked conversion for all nodes of this depth.
+         * @param first_row First control row of the requested node.
+         * @param normalized One segment's differentiated coefficients in unit-interval powers.
+         * @return Independent control block for the requested node.
+         */
+        template <int Count, class Powers>
+        static Eigen::Matrix<double, Count, DIM> fixedControls(const Eigen::MatrixXd &transform,
+                                                               int first_row, const Powers &normalized)
+        {
+            Eigen::Matrix<double, Count, DIM> controls = Eigen::Matrix<double, Count, DIM>::Zero();
+            for (int power = 0; power < Count; ++power)
+            {
+                controls.noalias() +=
+                    transform.col(power).template segment<Count>(first_row) * normalized.row(power);
+            }
+            return controls;
+        }
+
         /** @brief Convert one normalized polynomial to all its Bezier pieces.
          * @tparam Count Fixed number of controls in each piece.
          * @param segment Source segment with normalized derivatives already available.
@@ -1037,14 +1058,8 @@ namespace SplineTrajectory
             const int rows = kernel_->leaves_per_segment * Count;
             for (int row = 0; row < rows; row += Count)
             {
-                using Block = Eigen::Matrix<double, Count, DIM>;
-                Block controls = Block::Zero();
-                for (int power = 0; power < Count; ++power)
-                {
-                    controls.noalias() +=
-                        transform.col(power).template segment<Count>(row) * normalized.row(power);
-                }
-                controls_.template middleRows<Count>(segment * rows + row) = controls;
+                controls_.template middleRows<Count>(segment * rows + row) =
+                    fixedControls<Count>(transform, row, normalized);
             }
         }
 
@@ -1082,6 +1097,37 @@ namespace SplineTrajectory
             }
         }
 
+        /** @brief Cache duration scales and normalize one source segment into a workspace slot.
+         * @param segment Destination slot, zero for a streaming workspace.
+         * @param source Segment index in the input coefficient matrix.
+         * @param duration Positive physical duration in seconds.
+         * @param coefficients Ascending local powers of the source polynomial.
+         */
+        void normalizeSegment(int segment, int source, double duration, const CoefficientMatrix &coefficients)
+        {
+            const int count = controlsPerPiece();
+            // Power j of derivative r has scale (j+r)! / j! times duration^j.
+            const int base = source * kernel_->source_num_coeffs + kernel_->derivative_order;
+            auto scales = coefficient_scales_.row(segment);
+            // Preparation clears cached durations. Valid source durations are strictly positive.
+            if (duration != source_durations_(segment))
+            {
+                source_durations_(segment) = duration;
+                scales(0) = kernel_->derivative_factors(0);
+                double duration_power = 1.0;
+                for (int power = 1; power < count; ++power)
+                {
+                    duration_power *= duration;
+                    scales(power) = kernel_->derivative_factors(power) * duration_power;
+                }
+            }
+            auto normalized = normalized_derivative_.middleRows(segment * count, count);
+            for (int power = 0; power < count; ++power)
+            {
+                normalized.row(power) = scales(power) * coefficients.row(base + power);
+            }
+        }
+
         /** @brief Refresh hull controls and adjoint caches at the prepared topology.
          * @param breakpoints Strictly increasing physical times, one per segment boundary.
          * @param coefficients Borrowed local-power coefficients; normalized derivatives are retained for the adjoint.
@@ -1090,30 +1136,10 @@ namespace SplineTrajectory
          */
         void update(const std::vector<double> &breakpoints, const CoefficientMatrix &coefficients)
         {
-            const int count = controlsPerPiece();
             for (int segment = 0; segment < num_source_segments_; ++segment)
             {
-                // Power j of derivative r has scale (j+r)! / j! times duration^j.
                 const double duration = breakpoints[segment + 1] - breakpoints[segment];
-                const int base = segment * kernel_->source_num_coeffs + kernel_->derivative_order;
-                auto scales = coefficient_scales_.row(segment);
-                // Preparation clears cached durations. Valid source durations are strictly positive.
-                if (duration != source_durations_(segment))
-                {
-                    source_durations_(segment) = duration;
-                    scales(0) = kernel_->derivative_factors(0);
-                    double duration_power = 1.0;
-                    for (int power = 1; power < count; ++power)
-                    {
-                        duration_power *= duration;
-                        scales(power) = kernel_->derivative_factors(power) * duration_power;
-                    }
-                }
-                auto normalized = normalized_derivative_.middleRows(segment * count, count);
-                for (int power = 0; power < count; ++power)
-                {
-                    normalized.row(power) = scales(power) * coefficients.row(base + power);
-                }
+                normalizeSegment(segment, segment, duration, coefficients);
                 dispatchControlCount(
                     [&](auto width)
                     {
@@ -1138,6 +1164,134 @@ namespace SplineTrajectory
                 }
             }
             initialized_ = true;
+        }
+    };
+
+    /** @brief Visit a fixed Bezier mesh while pruning branches with provably zero cost and gradient.
+     * @tparam DIM Spatial dimension of each control point.
+     * @note Each level uses the same power restriction as a dense hull at that depth. Only one node's
+     *       controls are live at a time. Keep a separate workspace for each concurrent traversal.
+     */
+    template <int DIM>
+    class BezierConstraintWorkspace
+    {
+    public:
+        using Hull = ConvexHullWorkspace<DIM>;
+        using CoefficientMatrix = typename Hull::CoefficientMatrix;
+
+        /** @brief Prepare one reusable segment buffer and the immutable transforms for every level.
+         * @param polynomial Valid source polynomial. Only its topology is read.
+         * @param options Physical derivative order and final binary subdivision depth.
+         * @return Success or the topology error. Rejected preparation clears the workspace.
+         */
+        template <int MaxCoefficients>
+        Status prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options)
+        {
+            const int count = polynomial.coefficientCount();
+            const auto status = Hull::validateTopology(polynomial.numSegments(), count, options);
+            if (!status)
+            {
+                *this = {};
+                return status;
+            }
+
+            // The normalized powers are shared by every node of a source segment.
+            segment_.prepare(1, count, {options.derivative_order, 0});
+            levels_.resize(options.subdivision_depth + 1);
+            levels_.front() = segment_.kernel_;
+            for (int depth = 1; depth <= options.subdivision_depth; ++depth)
+            {
+                levels_[depth] =
+                    detail::HullKernelFactory::acquireKernel(count, options.derivative_order.value(), depth);
+            }
+            segments_ = polynomial.numSegments();
+            return Status::success();
+        }
+
+        /** @brief Visit unresolved leaves in the original segment-major order without allocating.
+         * @param polynomial Valid polynomial matching the prepared topology, borrowed for this call.
+         * @param certifies_zero Predicate (source segment, controls) for internal nodes only. True must
+         *        guarantee zero cost and zero partials for every descendant, including roundoff margins.
+         * @param visit Callback (global leaf index, controls) for each remaining fixed-depth leaf.
+         * @pre Successful preparation. Control references expire on callback return.
+         * @note A common convex zero-penalty set containing all parent controls also contains every child
+         *       control. Return false when uncertain. Depth zero always visits each original segment.
+         */
+        template <int MaxCoefficients, class Certificate, class Visitor>
+        void visitLeaves(const PPolyND<DIM, MaxCoefficients> &polynomial, Certificate &&certifies_zero,
+                         Visitor &&visit)
+        {
+            assert(!levels_.empty() && polynomial.isValid());
+            assert(polynomial.numSegments() == segments_);
+            assert(polynomial.coefficientCount() == levels_.front()->source_num_coeffs);
+
+            const auto &times = polynomial.breakpoints();
+            for (int segment = 0; segment < segments_; ++segment)
+            {
+                const double duration_s = times[segment + 1] - times[segment];
+                segment_.normalizeSegment(0, segment, duration_s, polynomial.coefficients());
+                visitBranch(segment, 0, 0, certifies_zero, visit);
+            }
+        }
+
+    private:
+        Hull segment_;
+        int segments_ = 0;
+        std::vector<std::shared_ptr<const detail::ConvexHullKernel>> levels_;
+
+        /** @brief Convert one node directly from normalized powers into the reusable control buffer.
+         * @param kernel Transform at this node's depth.
+         * @param index Local node index within that level.
+         * @return Borrowed controls overwritten by the next node.
+         */
+        const CoefficientMatrix &nodeControls(const detail::ConvexHullKernel &kernel, int index)
+        {
+            const int width = kernel.degree + 1;
+            const auto &transform = kernel.stacked_power_to_control;
+            auto &controls = segment_.controls_;
+            segment_.dispatchControlCount(
+                [&](auto count)
+                {
+                    constexpr int rows = decltype(count)::value;
+                    if constexpr (rows == Eigen::Dynamic)
+                    {
+                        const auto block = transform.middleRows(index * width, width);
+                        controls.noalias() = block.lazyProduct(segment_.normalized_derivative_);
+                    }
+                    else
+                    {
+                        controls.template topRows<rows>() = Hull::template fixedControls<rows>(
+                            transform, index * rows, segment_.normalized_derivative_);
+                    }
+                });
+            return controls;
+        }
+
+        /** @brief Descend only when the shared convex constraint cannot certify this branch.
+         * @param segment Original source segment index.
+         * @param depth Current depth, bounded by the validated topology.
+         * @param index Local node index at this depth.
+         * @param[in,out] certifies_zero Internal-node predicate.
+         * @param[in,out] visit Fixed-depth leaf visitor.
+         */
+        template <class Certificate, class Visitor>
+        void visitBranch(int segment, int depth, int index, Certificate &certifies_zero, Visitor &visit)
+        {
+            const auto &kernel = *levels_[depth];
+            const auto &controls = nodeControls(kernel, index);
+            if (depth == levels_.back()->subdivision_depth)
+            {
+                visit(segment * kernel.leaves_per_segment + index, controls);
+                return;
+            }
+            if (certifies_zero(segment, controls))
+            {
+                return;
+            }
+
+            // Child transforms use the same source powers, so the parent buffer can be overwritten.
+            visitBranch(segment, depth + 1, 2 * index, certifies_zero, visit);
+            visitBranch(segment, depth + 1, 2 * index + 1, certifies_zero, visit);
         }
     };
 

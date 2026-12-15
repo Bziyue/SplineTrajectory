@@ -284,6 +284,59 @@ namespace
             {"sparse", segments, degree, 0, "Bezier", depth, "active_backward_add", rows, active_time});
     }
 
+    /** @brief Measure the same squared half-space penalty on dense and certified meshes.
+     * @param[in,out] measurements Timings for a fixed-depth quintic mesh.
+     * @param polynomial Source curve with reproducible varying durations.
+     */
+    void addConstraintMeasurements(std::vector<Measurement> &measurements, const PPoly &polynomial)
+    {
+        constexpr int depth = 4;
+        constexpr double bound = 1.0;
+        constexpr double margin = 1e-10;
+        auto dense = Hull::fromPPoly(polynomial, {0, depth});
+        SplineTrajectory::BezierConstraintWorkspace<3> constraints;
+        if (!constraints.prepare(polynomial, {0, depth}))
+        {
+            throw std::runtime_error("Invalid constraint benchmark topology");
+        }
+        const auto inside = [](int, const Matrix &controls)
+        {
+            return controls.col(0).maxCoeff() < bound - margin;
+        };
+        const auto penalty = [bound](const auto &controls)
+        {
+            return (controls.col(0).array() - bound).max(0.0).square().sum();
+        };
+        const auto measure = [&](const char *direction, auto operation)
+        {
+            measurements.push_back({"constraints", polynomial.numSegments(), dense.sourceDegree(), 0,
+                                    "Bezier", depth, direction, static_cast<int>(dense.controls().rows()),
+                                    medianNanoseconds(operation)});
+        };
+        measure("dense_cost",
+                [&]()
+                {
+                    dense.update(polynomial);
+                    double cost = 0.0;
+                    for (int piece = 0; piece < dense.numPieces(); ++piece)
+                    {
+                        cost += penalty(dense.pieceControls(piece));
+                    }
+                    benchmark_sink += cost;
+                });
+        measure("certified_cost",
+                [&]()
+                {
+                    double cost = 0.0;
+                    constraints.visitLeaves(polynomial, inside,
+                                            [&](int, const Matrix &controls)
+                                            {
+                                                cost += penalty(controls);
+                                            });
+                    benchmark_sink += cost;
+                });
+    }
+
     void writeCsv(const std::string &path, const std::vector<Measurement> &measurements)
     {
         std::ofstream stream(path);
@@ -378,6 +431,7 @@ int main(int argc, char **argv)
     }
 
     addKinematicsMeasurements(measurements, generator);
+    addConstraintMeasurements(measurements, subdivision_polynomial);
     const std::string csv_path = argc > 1 ? argv[1] : "convex_hull_benchmark.csv";
     writeCsv(csv_path, measurements);
 
