@@ -14,7 +14,8 @@ using O = SplineTrajectory::SplineOptimizer<S>;
 '''
 contract = pathlib.Path(__file__).with_name('public_api.cpp')
 cases = [('public-api', contract.read_text(), None)]
-for header in ('SplineTrajectory.hpp', 'SplineOptimizer.hpp', 'SplineConvexHull.hpp'):
+for header in ('SplineTrajectory.hpp', 'SplineOptimizer.hpp', 'SplineConvexHull.hpp',
+               'SplineBSpline.hpp', 'SplineBandedGN.hpp'):
     cases.append((header, '#include "' + header + '"\nint main() {}', None))
 cases += [
     ('empty-objective', prefix + '''struct Objective {};

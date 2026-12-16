@@ -1,0 +1,470 @@
+#include "SplineBSpline.hpp"
+#include "AllocationCounter.hpp"
+#include "TestSupport.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <vector>
+
+namespace
+{
+    using namespace SplineTrajectory;
+    using spline_test::require;
+
+    /** @brief Independent dense implementation of the model protocol. */
+    struct DenseModel
+    {
+        Eigen::MatrixXd h;
+        int band = 0;
+        int width = 0;
+
+        void reset(int m, int b, int p)
+        {
+            band = m;
+            width = b;
+            h.setZero(m + p, m + p);
+        }
+
+        void add(int i, int j, double value)
+        {
+            require(i >= j, "Upper triangle passed to model");
+            h(i, j) += value;
+            if (i != j)
+            {
+                h(j, i) += value;
+            }
+        }
+
+        void addBandLower(int i, int j, double value)
+        {
+            require(i < band && i - j <= width, "Entry outside declared band");
+            add(i, j, value);
+        }
+
+        void addTailCross(int t, int i, double value)
+        {
+            add(band + t, i, value);
+        }
+
+        void addTailLower(int t, int u, double value)
+        {
+            add(band + t, band + u, value);
+        }
+    };
+
+    void close(double actual, double expected, double tolerance, const char *message)
+    {
+        const double error = std::abs(actual - expected) / std::max({1.0, std::abs(expected), std::abs(actual)});
+        if (!(error < tolerance))
+        {
+            std::cerr.precision(17);
+            std::cerr << message << " actual " << actual << " expected " << expected << " error " << error << '\n';
+            require(false, message);
+        }
+    }
+
+    template <int Dim>
+    struct Penalty
+    {
+        int calls = 0;
+        double measure = 0.0;
+
+        Status operator()(const BSplineSampleInfo &info, const BSplineState<Dim> &state,
+                          BSplineSampleOutput<Dim> &output)
+        {
+            require(info.node_index == calls++, "Noncontiguous quadrature index");
+            measure += info.weight;
+            const double residual = 0.3 + 0.01 * info.trajectory_time + 0.1 * state.squaredNorm();
+            output.cost = 0.5 * residual * residual;
+            const BSplineState<Dim> jacobian = 0.2 * state;
+            output.grad = residual * jacobian;
+            output.trajectory_time = 0.01 * residual;
+            return output.addCurvature(1.0, jacobian, 0.01);
+        }
+    };
+
+    /** @brief Exercise both hot paths, then perturb every component separately. */
+    template <class Spline, class Callback>
+    void checkGradients(BSplineBasis<Spline> &basis, Eigen::VectorXd x, Callback callback)
+    {
+        Eigen::VectorXd first, second;
+        DenseModel model;
+        double f, g;
+        require(basis.evaluateWithModel(x, callback, f, first, model).ok(), "Warm-up evaluation failed");
+        if constexpr (!std::is_same_v<Callback, std::nullptr_t>)
+        {
+            require(callback.calls == basis.quadratureNodeCount(), "Repeated or missing callbacks");
+            close(callback.measure, basis.totalDuration(x), 1e-12, "Quadrature weight sum");
+        }
+        second.resize(x.size());
+        callback = {};
+        Eigen::internal::set_is_malloc_allowed(false);
+        allocation_test::begin();
+        const Status one = basis.evaluate(x, callback, f, first);
+        callback = {};
+        const Status two = basis.evaluateWithModel(x, callback, g, second, model);
+        const auto allocations = allocation_test::end();
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(one.ok() && two.ok() && allocations == 0, "Hot evaluation failed or allocated");
+        require(f == g && first == second, "First derivatives differ with model");
+        require(model.h.rows() == x.size() && model.h.allFinite(), "Invalid model dimensions or values");
+        for (int i = 0; i < x.size(); ++i)
+        {
+            const double center = x(i);
+            const double step = 3e-6 * std::max(1.0, std::abs(center));
+            double plus, minus;
+            x(i) = center + step;
+            callback = {};
+            require(basis.evaluate(x, callback, plus, second).ok(), "Positive perturbation failed");
+            x(i) = center - step;
+            callback = {};
+            require(basis.evaluate(x, callback, minus, second).ok(), "Negative perturbation failed");
+            x(i) = center;
+            close(first(i), (plus - minus) / (2 * step), 1e-6, "Decision gradient");
+        }
+    }
+
+    template <int Dim>
+    SplineInput<Dim> makeInput(int n, int profile, bool moving)
+    {
+        SplineInput<Dim> input;
+        input.start_time = 0.375;
+        input.waypoints.resize(n + 1, Dim);
+        for (int i = 0; i <= n; ++i)
+        {
+            for (int d = 0; d < Dim; ++d)
+            {
+                input.waypoints(i, d) = 0.15 * std::sin(0.65 * i + 0.4 * d) + 0.02 * i * (d + 1);
+            }
+            if (i < n)
+            {
+                double duration = 2.0;
+                if (profile == 1)
+                {
+                    duration = 1.5 + 0.25 * ((3 * i + 2) % 6);
+                }
+                if (profile == 2)
+                {
+                    duration = 1.25 + 0.25 * ((5 * i + 1) % 9);
+                }
+                input.durations.push_back(duration);
+            }
+        }
+        if (moving)
+        {
+            for (int d = 0; d < Dim; ++d)
+            {
+                input.boundary.start.v(d) = 0.031 * (1 + d);
+                input.boundary.end.v(d) = -0.019 * (1 + d);
+                input.boundary.start.a(d) = -0.013 * (2 + d);
+                input.boundary.end.a(d) = 0.014 * (1 + d);
+                input.boundary.start.j(d) = 0.017 * (1 + d);
+                input.boundary.end.j(d) = -0.011 * (2 + d);
+            }
+        }
+        return input;
+    }
+
+    template <class Spline>
+    void checkCase(int n, int profile, bool moving, bool free_time)
+    {
+        constexpr int dim = Spline::kDimension;
+        const auto input = makeInput<dim>(n, profile, moving);
+        Spline original, exported;
+        require(original.update(input).ok(), "Source spline failed");
+        BSplineOptions options;
+        options.optimize_time = free_time;
+        options.min_segment_duration = 0.125;
+        options.integration_steps = profile == 1 ? 1 : 4;
+        BSplineBasis<Spline> basis;
+        require(basis.prepare(input, options).ok(), "Preparation failed");
+        require(basis.numSegments() == n && basis.numFreeControls() == n - 1 &&
+                basis.decisionSize() == (n - 1) * dim + free_time &&
+                basis.quadratureNodeCount() == n * options.integration_steps + 1, "Wrong topology");
+        Eigen::VectorXd x, fitted, gradient;
+        require(basis.fitFromWaypoints(input.waypoints, original.duration(), x).ok(), "Waypoint fit failed");
+        require(basis.fitFromSpline(original, fitted).ok(), "Source fit failed");
+        require(x == fitted, "Source and waypoint fits differ");
+        std::vector<double> durations;
+        require(basis.segmentDurations(x, durations).ok(), "Duration decode failed");
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            sum += basis.knotRatios()[i];
+            close(durations[i], input.durations[i], 1e-12, "Physical segment duration");
+        }
+        close(sum, n, 1e-12, "Knot normalization");
+        PiecewisePolynomial<dim> direct;
+        require(basis.exportPolynomial(x, direct).ok() && basis.exportSpline(x, exported).ok(), "Export failed");
+        require(basis.fitFromSpline(exported, fitted).ok(), "Round trip fit failed");
+        for (int i = 0; i < x.size(); ++i)
+        {
+            close(x(i), fitted(i), 1e-12, "Round trip control");
+        }
+        double energy;
+        require(basis.evaluate(x, nullptr, energy, gradient).ok(), "Energy evaluation failed");
+        close(energy, original.energy(), 1e-12, "B-spline energy");
+        close(exported.energy(), original.energy(), 1e-12, "Exported energy");
+        double integrated = 0.0;
+        // Four-point Gauss quadrature independently integrates even squared snap exactly.
+        constexpr double nodes[] = {-0.8611363115940526, -0.3399810435848563,
+                                     0.3399810435848563, 0.8611363115940526};
+        constexpr double weights[] = {0.3478548451374539, 0.6521451548625461,
+                                       0.6521451548625461, 0.3478548451374539};
+        for (int i = 0; i < n; ++i)
+        {
+            const double h = input.durations[i];
+            for (int k = 0; k < 4; ++k)
+            {
+                const auto derivative = direct[i].evaluateLocal(0.5 * h * (1 + nodes[k]), Spline::kMinDerivativeOrder);
+                integrated += 0.5 * h * weights[k] * derivative.squaredNorm();
+            }
+            for (int k = 0; k <= 6; ++k)
+            {
+                const double t = h * k / 6;
+                for (int r = 0; r <= 3; ++r)
+                {
+                    const auto expected = original.polynomial()[i].evaluateLocal(t, r);
+                    const auto spline = exported.polynomial()[i].evaluateLocal(t, r);
+                    const auto polynomial = direct[i].evaluateLocal(t, r);
+                    for (int d = 0; d < dim; ++d)
+                    {
+                        close(spline(d), expected(d), 1e-12, "Exported spline sample");
+                        close(polynomial(d), expected(d), 1e-12, "Direct polynomial sample");
+                    }
+                }
+            }
+        }
+        close(integrated, original.energy(), 1e-12, "Direct polynomial energy");
+        const auto inspect = [&](const BSplineSampleInfo &info, const BSplineState<dim> &state,
+                                 BSplineSampleOutput<dim> &)
+        {
+            const int i = info.segment_index;
+            const double local = info.alpha * input.durations[i];
+            close(info.trajectory_time, original.breakpoints()[i] + local, 1e-12, "Quadrature time");
+            for (int r = 0; r < 4; ++r)
+            {
+                const auto value = original.polynomial()[i].evaluateLocal(local, r);
+                for (int d = 0; d < dim; ++d)
+                {
+                    close(state(r, d), value(d), 1e-12, "Callback sample");
+                }
+            }
+            return Status::success();
+        };
+        require(basis.evaluate(x, inspect, energy, gradient).ok(), "Quadrature sample mismatch");
+        checkGradients(basis, x, nullptr);
+        checkGradients(basis, x, Penalty<dim>{});
+    }
+
+    template <class Spline>
+    void checkFamily()
+    {
+        for (int n : {1, 2, 3, 7, 16})
+        {
+            for (int profile : {0, 1, 2})
+            {
+                for (bool moving : {false, true})
+                {
+                    for (bool free_time : {false, true})
+                    {
+                        checkCase<Spline>(n, profile, moving, free_time);
+                    }
+                }
+            }
+        }
+    }
+    /** @brief Compare the entire model with finite-difference residual Jacobians.
+     * @note Freeze the trapezoidal measure for sample curvature. The energy residual
+     *       includes its square-root measure, so its time block also changes with scale.
+     */
+    template <class Spline>
+    void checkModel(int n)
+    {
+        constexpr int dim = Spline::kDimension;
+        auto input = makeInput<dim>(n, 2, true);
+        BSplineBasis<Spline> basis;
+        BSplineOptions options;
+        options.optimize_time = true;
+        options.energy_weight = 0.7;
+        options.integration_steps = 3;
+        require(basis.prepare(input, options).ok(), "Model preparation");
+        Eigen::VectorXd x, g;
+        double duration = 0.0;
+        for (double h : input.durations)
+        {
+            duration += h;
+        }
+        require(basis.fitFromWaypoints(input.waypoints, duration, x).ok(), "Model fit");
+        DenseModel model;
+        double f;
+        Penalty<dim> penalty;
+        require(basis.evaluateWithModel(x, penalty, f, g, model).ok(), "Model assembly");
+        const int count = basis.quadratureNodeCount();
+        const auto residuals = [&](const Eigen::VectorXd &candidate)
+        {
+            PiecewisePolynomial<dim> poly;
+            require(basis.exportPolynomial(candidate, poly).ok(), "Residual export");
+            Eigen::VectorXd residual(count + n * 4 * dim);
+            for (int k = 0; k < count; ++k)
+            {
+                const int segment = std::min(n - 1, k / 3);
+                const int step = k - 3 * segment;
+                const double h = basis.timeScale(candidate) * basis.knotRatios()[segment];
+                const double t = h * step / 3;
+                double weight = input.durations[segment] / 3;
+                if (step == 0 || step == 3)
+                {
+                    weight *= 0.5;
+                }
+                if (step == 0 && segment > 0)
+                {
+                    weight += input.durations[segment - 1] / 6;
+                }
+                double norm = 0.0;
+                for (int r = 0; r < 4; ++r)
+                {
+                    norm += poly[segment].evaluateLocal(t, r).squaredNorm();
+                }
+                residual(k) = std::sqrt(weight) * (0.3 + 0.01 * (poly.breakpoints()[segment] + t) + 0.1 * norm);
+            }
+            constexpr double points[] = {-0.8611363115940526, -0.3399810435848563,
+                                          0.3399810435848563, 0.8611363115940526};
+            constexpr double weights[] = {0.3478548451374539, 0.6521451548625461,
+                                           0.6521451548625461, 0.3478548451374539};
+            for (int i = 0; i < n; ++i)
+            {
+                const double h = basis.timeScale(candidate) * basis.knotRatios()[i];
+                for (int j = 0; j < 4; ++j)
+                {
+                    const double t = 0.5 * h * (1 + points[j]);
+                    residual.segment(count + (4 * i + j) * dim, dim) =
+                        std::sqrt(options.energy_weight * h * weights[j]) *
+                        poly[i].evaluateLocal(t, Spline::kMinDerivativeOrder);
+                }
+            }
+            return residual;
+        };
+        Eigen::MatrixXd jac(count + n * 4 * dim, x.size());
+        for (int j = 0; j < x.size(); ++j)
+        {
+            Eigen::VectorXd delta = Eigen::VectorXd::Zero(x.size());
+            delta(j) = 1e-5;
+            jac.col(j) = (residuals(x + delta) - residuals(x - delta)) / 2e-5;
+        }
+        const Eigen::MatrixXd reference = jac.transpose() * jac;
+        for (int i = 0; i < x.size(); ++i)
+        {
+            for (int j = 0; j < x.size(); ++j)
+            {
+                close(model.h(i, j), reference(i, j), 1e-7, "Gauss-Newton entry");
+            }
+        }
+    }
+
+    void checkContracts()
+    {
+        BSplineBasis<QuinticSpline2D> basis;
+        Eigen::VectorXd x, g;
+        double f = 0.0;
+        require(basis.evaluate(x, nullptr, f, g).code == ErrorCode::NotPrepared, "Unprepared evaluation");
+        SplineInput<2> empty;
+        require(basis.prepare(empty).code == ErrorCode::InvalidInput, "Empty durations accepted");
+        auto input = makeInput<2>(3, 0, false);
+        const Eigen::Vector2d start = input.waypoints.row(0);
+        const Eigen::Vector2d end = input.waypoints.row(3);
+        BSplineOptions options;
+        const auto prepare = [&] { return basis.prepare(3, start, end, 6.0, {}, options); };
+        options.ratios = {1, 1};
+        require(prepare().code == ErrorCode::DimensionMismatch, "Short ratios accepted");
+        for (double bad : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()})
+        {
+            options.ratios = {1, bad, 1};
+            require(prepare().code == ErrorCode::InvalidInput, "Invalid ratios accepted");
+        }
+        options.ratios.clear();
+        options.integration_steps = 0;
+        require(!prepare(), "Zero integration count accepted");
+        options.integration_steps = std::numeric_limits<int>::max();
+        require(prepare().code == ErrorCode::ResourceLimit, "Node overflow accepted");
+        options.integration_steps = 2;
+        options.min_segment_duration = 2.0;
+        require(!prepare(), "Duration floor ignored");
+        options.min_segment_duration = 0.01;
+        require(prepare().ok() && basis.knotRatios() == std::vector<double>(3, 1.0), "Default uniform knots");
+        Eigen::MatrixXd wrong = Eigen::MatrixXd::Zero(4, 3);
+        require(basis.fitFromWaypoints(wrong, 6.0, x).code == ErrorCode::DimensionMismatch, "Wrong dimension");
+        require(!basis.fitFromWaypoints(input.waypoints, 5.0, x), "Fixed time changed");
+        require(!basis.fitFromSpline(QuinticSpline2D{}, x), "Invalid source accepted");
+        require(basis.evaluate(x, nullptr, f, g).code == ErrorCode::DimensionMismatch, "Wrong decision size");
+        require(basis.fitFromWaypoints(input.waypoints, 6.0, x).ok(), "Uniform fit failed");
+        const auto reject = [](const auto &, const auto &, auto &)
+        {
+            return Status{ErrorCode::InvalidState, "Callback rejected sample"};
+        };
+        const auto failure = basis.evaluate(x, reject, f, g);
+        require(failure.code == ErrorCode::InvalidState && failure.index == 0 && std::isinf(f) && g.isZero(),
+                "Callback failure lost");
+        DenseModel model;
+        const auto negative = [](const auto &, const auto &state, auto &out)
+        {
+            return out.addCurvature(-1.0, state);
+        };
+        require(!basis.evaluateWithModel(x, negative, f, g, model), "Negative curvature accepted");
+        BSplineSampleOutput<2> output;
+        for (int i = 0; i < output.kCapacity; ++i)
+        {
+            require(output.addCurvature(1.0, output.grad).ok(), "Premature capacity limit");
+        }
+        require(output.addCurvature(1.0, output.grad).code == ErrorCode::ResourceLimit, "Capacity exceeded");
+        x(0) = std::numeric_limits<double>::quiet_NaN();
+        require(!basis.evaluate(x, nullptr, f, g), "Nonfinite decision accepted");
+        options.ratios = {2, 1, 3};
+        require(prepare().ok(), "Nonuniform resampling preparation");
+        QuinticSpline2D source, sampled;
+        require(source.update(input).ok() && basis.fitFromSpline(source, x).ok() &&
+                basis.exportSpline(x, sampled).ok(), "Nonmatching knot fit");
+        for (int i = 1; i < 3; ++i)
+        {
+            const auto point = source.polynomial().evaluate(source.startTime() + sampled.breakpoints()[i]);
+            require((sampled.waypoints().row(i).transpose() - point).norm() < 1e-12, "Wrong resampling time");
+        }
+        options.optimize_time = true;
+        options.duration_weight = 0.3;
+        options.min_segment_duration = 0.15;
+        input = makeInput<2>(3, 0, true);
+        require(basis.prepare(input, options).ok() && basis.fitFromWaypoints(input.waypoints, 2.4, x).ok(),
+                "Short time fit");
+        require(x(x.size() - 1) < 0.0 && basis.knotRatios()[1] == 0.5, "Explicit ratios or inverse time");
+        close(basis.totalDuration(x), 2.4, 1e-12, "Short time round trip");
+        checkGradients(basis, x, Penalty<2>{});
+        x(x.size() - 1) = -100;
+        std::vector<double> durations;
+        require(basis.segmentDurations(x, durations).ok() && durations[1] > options.min_segment_duration,
+                "Minimum physical duration violated");
+        input.boundary.end.a(0) = std::numeric_limits<double>::infinity();
+        require(!basis.prepare(input) && !basis.isPrepared(), "Invalid preparation retained state");
+    }
+
+}
+
+int main()
+{
+    return spline_test::run("B-spline", []
+    {
+        checkContracts();
+        checkModel<CubicSpline2D>(1);
+        checkModel<QuinticSpline2D>(7);
+        checkModel<SepticSpline3D>(7);
+        checkCase<QuinticSpline1D>(3, 1, true, true);
+        checkFamily<CubicSpline2D>();
+        checkFamily<CubicSpline3D>();
+        checkFamily<QuinticSpline2D>();
+        checkFamily<QuinticSpline3D>();
+        checkFamily<SepticSpline2D>();
+        checkFamily<SepticSpline3D>();
+    });
+}

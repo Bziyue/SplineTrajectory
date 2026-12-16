@@ -24,13 +24,15 @@ interface, and differentiable convex-hull conversions.
 | Quintic | 5 | Squared jerk | MINCO S3 |
 | Septic | 7 | Squared snap | MINCO S4 |
 
-The library is organized into three public headers:
+The library is organized into five public headers:
 
 | Header | Features |
 | --- | --- |
 | `SplineTrajectory.hpp` | Splines, energy gradients, piecewise polynomials and sampling |
 | `SplineOptimizer.hpp` | Decision variables, objective composition and gradient propagation |
 | `SplineConvexHull.hpp` | Bezier control points, subdivision and adjoints |
+| `SplineBSpline.hpp` | Nonuniform B-spline controls, optional total time, exact gradients and local curvature |
+| `SplineBandedGN.hpp` | Independent damped Gauss–Newton solver for banded systems with a small dense tail |
 
 ## 🔁 Gradient Propagation
 
@@ -249,6 +251,7 @@ Choose costs by the planning requirement; custom functors return a `double` (cos
 
 | Example | Objective |
 | --- | --- |
+| [B-spline and banded Gauss–Newton](examples/bspline_banded_gn.cpp) | Minimum jerk, total duration and a soft obstacle penalty |
 | [Basic optimizer](examples/basic_optimizer.cpp) | Minimum jerk and total duration |
 | [Corridor](examples/corridor_optimizer.cpp) | Segment corridors, speed and acceleration |
 | [ESDF](examples/esdf_optimizer.cpp) | Distance-field obstacle avoidance and derivative limits |
@@ -264,7 +267,7 @@ Choose costs by the planning requirement; custom functors return a `double` (cos
 - [x] MINCO-equivalent gradient propagation
 - [x] Clamped septic spline support
 - [x] Spline convex-hull conversion support
-- [ ] N-dimensional non-uniform B-spline support
+- [x] N-dimensional non-uniform B-spline support
 
 ## 📄 License
 

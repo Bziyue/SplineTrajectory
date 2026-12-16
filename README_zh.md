@@ -23,13 +23,15 @@
 | 五次样条 | 5 | Jerk | MINCO S3 |
 | 七次样条 | 7 | Snap | MINCO S4 |
 
-库由三个公共头文件组成：
+库由五个公共头文件组成：
 
 | 头文件 | 功能 |
 | --- | --- |
 | `SplineTrajectory.hpp` | 样条、能量梯度、分段多项式与采样 |
 | `SplineOptimizer.hpp` | 决策变量、目标组合与梯度传播 |
 | `SplineConvexHull.hpp` | Bezier 控制点、细分与伴随反传 |
+| `SplineBSpline.hpp` | 非均匀 B 样条控制点、可选总时长变量、精确梯度与局部曲率 |
+| `SplineBandedGN.hpp` | 独立的阻尼 Gauss–Newton 求解器，支持带状主块和小规模稠密尾块 |
 
 ## 🔁 梯度传播
 
@@ -236,6 +238,7 @@ int main()
 
 | 示例 | 优化目标 |
 | --- | --- |
+| [B 样条与带状 Gauss–Newton](examples/bspline_banded_gn.cpp) | 最小 jerk、总时长与软避障惩罚 |
 | [基础优化](examples/basic_optimizer.cpp) | 最小 jerk 与总时长 |
 | [走廊优化](examples/corridor_optimizer.cpp) | 分段走廊、速度与加速度 |
 | [ESDF 避障](examples/esdf_optimizer.cpp) | 距离场避障与导数约束 |
@@ -251,7 +254,7 @@ int main()
 - [x] 与 MINCO 等价的梯度传播
 - [x] 夹持边界七次样条支持
 - [x] 样条凸包转换支持
-- [ ] N 维非均匀 B 样条支持
+- [x] N 维非均匀 B 样条支持
 
 ## 📄 许可证
 
