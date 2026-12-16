@@ -364,6 +364,209 @@ namespace
         }
     }
 
+    /** @brief Express the same active set with compact terms or full scalar residuals. */
+    template <int Dim>
+    struct SparsePenalty
+    {
+        bool compact;
+        int calls = 0;
+
+        Status operator()(const BSplineSampleInfo &info, const BSplineState<Dim> &state,
+                          BSplineSampleOutput<Dim> &out)
+        {
+            require(info.node_index == calls++, "Repeated capture callback");
+            require(out.cost == 0.0 && out.grad.isZero(0.0) && out.trajectory_time == 0.0 &&
+                    out.term_count == 0 && out.derivative_term_count == 0 && out.isotropic_term_count == 0,
+                    "Stale output at a reused quadrature node");
+            if (info.node_index % 5 == 1)
+            {
+                return Status::success();
+            }
+
+            // Include a multi-row residual before the sparse terms to check scatter order.
+            BSplineState<Dim> jac = BSplineState<Dim>::Zero();
+            if (info.node_index % 3 == 0)
+            {
+                jac.row(0).setConstant(0.15);
+                jac.row(3).setConstant(-0.03);
+                const double value = (jac.array() * state.array()).sum();
+                out.cost += 0.5 * value * value;
+                out.grad += value * jac;
+                if (const auto status = out.addCurvature(1.0, jac); !status)
+                {
+                    return status;
+                }
+                jac.setZero();
+            }
+
+            const int r = info.node_index % 4;
+            const int q = (r + 1) % 4;
+            typename BSplineSampleOutput<Dim>::Vector normal;
+            for (int d = 0; d < Dim; ++d)
+            {
+                normal(d) = 0.17 - 0.35 * d;
+            }
+            const double value = normal.dot(state.row(r)) + 0.04 * info.trajectory_time;
+            out.cost += 0.35 * value * value + 0.1 * state.row(q).squaredNorm();
+            out.grad.row(r) += 0.7 * value * normal.transpose();
+            out.grad.row(q) += 0.2 * state.row(q);
+            out.trajectory_time = 0.028 * value;
+            if (compact)
+            {
+                if (const auto status = out.addDerivativeCurvature(r, 0.7, normal, 0.04); !status)
+                {
+                    return status;
+                }
+                return out.addIsotropicCurvature(q, 0.2);
+            }
+
+            jac.row(r) = normal.transpose();
+            if (const auto status = out.addCurvature(0.7, jac, 0.04); !status)
+            {
+                return status;
+            }
+            jac.setZero();
+            for (int d = 0; d < Dim; ++d)
+            {
+                jac(q, d) = 1.0;
+                if (const auto status = out.addCurvature(0.2, jac); !status)
+                {
+                    return status;
+                }
+                jac(q, d) = 0.0;
+            }
+            return Status::success();
+        }
+    };
+
+    /** @brief Compare all band, border and tail entries, including one-span time-only problems. */
+    template <class Spline>
+    void checkSparseCapture(int n, bool moving, bool free_time)
+    {
+        constexpr int dim = Spline::kDimension;
+        const auto input = makeInput<dim>(n, 2, moving);
+        BSplineOptions options;
+        options.integration_steps = 8;
+        options.optimize_time = free_time;
+        options.min_segment_duration = 0.1;
+        options.energy_weight = n == 1 ? 0.0 : 0.4;
+        BSplineBasis<Spline> basis;
+        Eigen::VectorXd x, reference_grad, direct_grad;
+        double duration = 0.0;
+        for (double h : input.durations)
+        {
+            duration += h;
+        }
+        require(basis.prepare(input, options).ok() &&
+                basis.fitFromWaypoints(input.waypoints, duration, x).ok(), "Sparse capture preparation");
+        if (free_time)
+        {
+            x(x.size() - 1) -= 0.25;
+        }
+        DenseModel reference, direct, delayed;
+        double reference_cost, direct_cost;
+        SparsePenalty<dim> full{false};
+        SparsePenalty<dim> compact{true};
+        require(basis.evaluateWithModel(x, full, reference_cost, reference_grad, reference).ok(),
+                "Full curvature evaluation");
+        require(basis.evaluateWithModel(x, compact, direct_cost, direct_grad, direct).ok(),
+                "Compact curvature evaluation");
+        require(reference_cost == direct_cost && reference_grad == direct_grad, "Sparse gradient changed");
+        for (int i = 0; i < x.size(); ++i)
+        {
+            for (int j = 0; j < x.size(); ++j)
+            {
+                require(std::abs(reference.h(i, j) - direct.h(i, j)) < 1e-13, "Sparse curvature entry");
+            }
+        }
+
+        delayed.reset(direct.band, direct.width, free_time ? 1 : 0);
+        Eigen::VectorXd grad(x.size());
+        double cost;
+        compact.calls = 0;
+        const auto &snapshot = basis;
+        Eigen::internal::set_is_malloc_allowed(false);
+        allocation_test::begin();
+        const auto captured = basis.evaluateCapture(x, compact, cost, grad);
+        const auto assembled = snapshot.assembleCapturedModel(delayed);
+        const auto allocations = allocation_test::end();
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(captured.ok() && assembled.ok() && allocations == 0, "Capture or assembly failed or allocated");
+        require(compact.calls == basis.quadratureNodeCount(), "Model assembly repeated sample queries");
+        require(cost == direct_cost && grad == direct_grad && direct.h == delayed.h &&
+                direct.band == delayed.band && direct.width == delayed.width, "Delayed model differs");
+
+        // Changing the live workspace must not change the snapshot.
+        x.array() += 0.12;
+        require(basis.evaluate(x, nullptr, cost, grad).ok() && snapshot.assembleCapturedModel(delayed).ok() &&
+                direct.h == delayed.h, "An unrelated evaluation modified captured projections");
+        require(basis.evaluateCapture(x, nullptr, cost, grad).ok() && snapshot.assembleCapturedModel(delayed).ok() &&
+                basis.evaluateWithModel(x, nullptr, direct_cost, direct_grad, direct).ok() &&
+                direct.h == delayed.h && cost == direct_cost && grad == direct_grad, "Stale captured terms");
+    }
+
+    void checkCaptureContracts()
+    {
+        // Keep the original five-field aggregate initializer warning-free.
+        BSplineSampleOutput<2> out{0.0, BSplineState<2>::Zero(), 0.0, {}, 0};
+        const Eigen::Vector2d normal(1, -2);
+        require(!out.addDerivativeCurvature(-1, 1.0, normal) && !out.addDerivativeCurvature(4, 1.0, normal) &&
+                !out.addIsotropicCurvature(-1, 1.0) && !out.addIsotropicCurvature(4, 1.0),
+                "Invalid derivative order accepted");
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        require(!out.addIsotropicCurvature(1, -0.5) && !out.addDerivativeCurvature(2, nan, normal) &&
+                !out.addDerivativeCurvature(2, 1.0, normal, nan) &&
+                !out.addDerivativeCurvature(2, 1.0, Eigen::Vector2d(nan, 1)), "Invalid curvature data accepted");
+        for (int i = 0; i < out.kCapacity; ++i)
+        {
+            require(out.addIsotropicCurvature(0, 1.0).ok() && out.addDerivativeCurvature(1, 1.0, normal).ok(),
+                    "Premature sparse curvature capacity limit");
+        }
+        require(out.addIsotropicCurvature(0, 1.0).code == ErrorCode::ResourceLimit &&
+                out.addDerivativeCurvature(1, 1.0, normal).code == ErrorCode::ResourceLimit,
+                "Sparse curvature capacity exceeded");
+
+        BSplineBasis<QuinticSpline2D> basis;
+        DenseModel model;
+        Eigen::VectorXd x, g;
+        double cost;
+        const auto input = makeInput<2>(3, 0, true);
+        require(!basis.assembleCapturedModel(model) && basis.prepare(input).ok() &&
+                basis.fitFromWaypoints(input.waypoints, 6.0, x).ok() && !basis.assembleCapturedModel(model),
+                "Assembly without a capture");
+        int per_node = 4;
+        const auto fill = [&](const auto &, const auto &, auto &output)
+        {
+            for (int i = 0; i < per_node; ++i)
+            {
+                if (const auto status = output.addIsotropicCurvature(i % 4, 1.0); !status)
+                {
+                    return status;
+                }
+            }
+            return Status::success();
+        };
+        require(basis.evaluateCapture(x, fill, cost, g).ok() && basis.assembleCapturedModel(model).ok(),
+                "Capture at reserved capacity failed");
+        per_node = 5;
+        Eigen::internal::set_is_malloc_allowed(false);
+        allocation_test::begin();
+        const auto overflow = basis.evaluateCapture(x, fill, cost, g);
+        const auto allocations = allocation_test::end();
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(overflow.code == ErrorCode::ResourceLimit && allocations == 0 && std::isinf(cost) && g.isZero() &&
+                !basis.assembleCapturedModel(model), "Overflow published a partial model or allocated");
+        require(basis.evaluateWithModel(x, fill, cost, g, model).ok(), "Capture limit restricted direct assembly");
+        const auto reject = [](const auto &, const auto &, auto &)
+        {
+            return Status{ErrorCode::InvalidState, "Rejected capture"};
+        };
+        require(basis.evaluateCapture(x, nullptr, cost, g).ok() && !basis.evaluateCapture(x, reject, cost, g) &&
+                !basis.assembleCapturedModel(model), "Failed callback preserved stale capture");
+        require(basis.evaluateCapture(x, nullptr, cost, g).ok() && basis.prepare(input).ok() &&
+                !basis.assembleCapturedModel(model), "Repreparation preserved stale capture");
+    }
+
     void checkContracts()
     {
         BSplineBasis<QuinticSpline2D> basis;
@@ -456,6 +659,18 @@ int main()
     return spline_test::run("B-spline", []
     {
         checkContracts();
+        checkCaptureContracts();
+        for (bool moving : {false, true})
+        {
+            for (bool free_time : {false, true})
+            {
+                checkSparseCapture<QuinticSpline1D>(3, moving, free_time);
+                checkSparseCapture<CubicSpline2D>(7, moving, free_time);
+                checkSparseCapture<QuinticSpline3D>(9, moving, free_time);
+                checkSparseCapture<SepticSpline3D>(1, moving, free_time);
+                checkSparseCapture<SepticSpline3D>(12, moving, free_time);
+            }
+        }
         checkModel<CubicSpline2D>(1);
         checkModel<QuinticSpline2D>(7);
         checkModel<SepticSpline3D>(7);

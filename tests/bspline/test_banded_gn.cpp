@@ -128,6 +128,58 @@ namespace
         return result;
     }
 
+    /** @brief Each accepted trial supplies the next model without a second sampling pass. */
+    void checkCapturedSolve()
+    {
+        SplineInput<2> input;
+        input.durations = {1.0, 1.3, 1.2, 1.5};
+        input.waypoints.resize(5, 2);
+        input.waypoints << 0, 0, 1, 0.8, 2, -0.3, 3, 0.5, 4, 0;
+        input.boundary.start.v.x() = 0.2;
+        BSplineBasis<QuinticSpline2D> basis;
+        Eigen::VectorXd x;
+        require(basis.prepare(input).ok() && basis.fitFromWaypoints(input.waypoints, 5.0, x).ok(),
+                "Capture solver preparation");
+        int queries = 0;
+        int trials = 0;
+        int assemblies = 0;
+        bool captured = false;
+        const auto sample = [&](const BSplineSampleInfo &, const BSplineState<2> &state,
+                                BSplineSampleOutput<2> &out)
+        {
+            ++queries;
+            out.cost = 0.5 * state.row(0).squaredNorm();
+            out.grad.row(0) = state.row(0);
+            return out.addIsotropicCurvature(0, 1.0);
+        };
+        const auto eval = [&](const Eigen::VectorXd &v, bool build, double &cost, Eigen::VectorXd &gradient,
+                              BandedArrowheadMatrix &model)
+        {
+            if (!build)
+            {
+                ++trials;
+                const Status status = basis.evaluateCapture(v, sample, cost, gradient);
+                captured = status.ok();
+                return status;
+            }
+            if (!captured)
+            {
+                return basis.evaluateWithModel(v, sample, cost, gradient, model);
+            }
+            captured = false;
+            ++assemblies;
+            return basis.assembleCapturedModel(model);
+        };
+        const auto result = solveNoMalloc(x, eval);
+        // solveNoMalloc runs two identical solves, each with one initial direct assembly.
+        require(queries == (trials + 2) * basis.quadratureNodeCount() && assemblies == 2 * result.iterations,
+                "Accepted points triggered repeated sampling");
+        Eigen::VectorXd gradient;
+        double cost;
+        require(basis.evaluate(x, sample, cost, gradient).ok() && cost == result.cost &&
+                gradient.lpNorm<Eigen::Infinity>() == result.gradient_inf_norm, "Stale accepted value or gradient");
+    }
+
     void checkNonlinear()
     {
         constexpr int n = 17;
@@ -354,6 +406,7 @@ int main()
     {
         checkMatrix();
         checkNonlinear();
+        checkCapturedSolve();
         checkStopping();
         for (bool moving : {false, true})
         {

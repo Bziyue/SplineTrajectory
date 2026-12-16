@@ -48,84 +48,140 @@ namespace SplineTrajectory
      */
     class BandedArrowheadMatrix
     {
-        Eigen::MatrixXd band_, cross_, tail_;
-        Eigen::MatrixXd lower_, border_, schur_;
+        // Keep the column-slice layout even when a caller configures row-major Eigen defaults.
+        using Columns = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor>;
+        Columns band_, cross_, tail_;
+        Columns lower_, border_, schur_;
 
-        /** @brief Factor A and compute the lower-left Cholesky block B L^{-T}. */
-        bool factorBand(double damping)
+        /** @brief Subtract a scaled disjoint column slice, with independent contiguous lanes. */
+        static void subtractColumn(double *EIGEN_RESTRICT destination, const double *EIGEN_RESTRICT source,
+                                   int count, double multiplier)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                destination[i] -= source[i] * multiplier;
+            }
+        }
+
+        /** @brief Factor A and compute the lower-left Cholesky block B L^{-T}.
+         * @note Distribute each new column over the overlapping lower slices of later
+         *       columns. This preserves the subtraction order of every pivot.
+         */
+        template <int Tail>
+        bool factorColumns(double damping)
         {
             const int m = bandDimension();
             const int b = halfBandwidth();
+            const int p = tailDimension();
+            const Eigen::Index stride = lower_.outerStride();
+            lower_ = band_;
+            border_ = cross_;
             for (int j = 0; j < m; ++j)
             {
-                const int first = std::max(0, j - b);
-                double pivot = band_(0, j) + damping;
-                for (int k = first; k < j; ++k)
-                {
-                    const double l = lower_(j - k, k);
-                    pivot -= l * l;
-                }
-                if (!(pivot > 0.0) || !std::isfinite(pivot))
+                lower_.data()[j * stride] += damping;
+            }
+            for (int j = 0; j < m; ++j)
+            {
+                double *column = lower_.data() + j * stride;
+                if (!(column[0] > 0.0) || !std::isfinite(column[0]))
                 {
                     return false;
                 }
-                const double diagonal = std::sqrt(pivot);
-                lower_(0, j) = diagonal;
-                const int last = j + std::min(b, m - 1 - j);
-                for (int i = j + 1; i <= last; ++i)
+                const double diagonal = std::sqrt(column[0]);
+                column[0] = diagonal;
+                const int count = std::min(b, m - 1 - j);
+                for (int i = 1; i <= count; ++i)
                 {
-                    double value = band_(i - j, j);
-                    for (int k = std::max(0, i - b); k < j; ++k)
-                    {
-                        value -= lower_(i - k, k) * lower_(j - k, k);
-                    }
-                    lower_(i - j, j) = value / diagonal;
+                    column[i] /= diagonal;
                 }
-                for (int t = 0; t < tailDimension(); ++t)
+                if constexpr (Tail == 1)
                 {
-                    double value = cross_(t, j);
-                    for (int k = first; k < j; ++k)
+                    border_.data()[j] /= diagonal;
+                }
+                else if constexpr (Tail == Eigen::Dynamic)
+                {
+                    double *border = border_.data() + Eigen::Index(j) * p;
+                    for (int t = 0; t < p; ++t)
                     {
-                        value -= border_(t, k) * lower_(j - k, k);
+                        border[t] /= diagonal;
                     }
-                    border_(t, j) = value / diagonal;
+                }
+                for (int i = 1; i <= count; ++i)
+                {
+                    const double value = column[i];
+                    subtractColumn(column + i * stride, column + i, count - i + 1, value);
+                    if constexpr (Tail == 1)
+                    {
+                        border_.data()[j + i] -= border_.data()[j] * value;
+                    }
+                    else if constexpr (Tail == Eigen::Dynamic)
+                    {
+                        const double *border = border_.data() + Eigen::Index(j) * p;
+                        subtractColumn(border_.data() + Eigen::Index(j + i) * p, border, p, value);
+                    }
                 }
             }
             return true;
         }
 
+        bool factorBand(double damping)
+        {
+            if (tailDimension() == 0)
+            {
+                return factorColumns<0>(damping);
+            }
+            if (tailDimension() == 1)
+            {
+                return factorColumns<1>(damping);
+            }
+            return factorColumns<Eigen::Dynamic>(damping);
+        }
+
         /** @brief Form and factor the damped Schur complement one column at a time. */
         bool factorTail(double damping)
         {
-            for (int j = 0; j < tailDimension(); ++j)
+            const int m = bandDimension();
+            const int p = tailDimension();
+            if (p == 1)
             {
-                for (int i = j; i < tailDimension(); ++i)
+                double pivot = tail_(0, 0) + damping;
+                const double *row = border_.data();
+                for (int k = 0; k < m; ++k)
                 {
-                    double value = tail_(i, j);
-                    if (i == j)
-                    {
-                        value += damping;
-                    }
-                    for (int k = 0; k < bandDimension(); ++k)
-                    {
-                        value -= border_(i, k) * border_(j, k);
-                    }
-                    for (int k = 0; k < j; ++k)
-                    {
-                        value -= schur_(i, k) * schur_(j, k);
-                    }
-                    if (i == j)
-                    {
-                        if (!(value > 0.0) || !std::isfinite(value))
-                        {
-                            return false;
-                        }
-                        schur_(i, j) = std::sqrt(value);
-                    }
-                    else
-                    {
-                        schur_(i, j) = value / schur_(j, j);
-                    }
+                    pivot -= row[k] * row[k];
+                }
+                if (!(pivot > 0.0) || !std::isfinite(pivot))
+                {
+                    return false;
+                }
+                schur_(0, 0) = std::sqrt(pivot);
+                return true;
+            }
+            const Eigen::Index stride = p;
+            for (int j = 0; j < p; ++j)
+            {
+                const Eigen::Index offset = j * stride + j;
+                double *column = schur_.data() + offset;
+                std::copy_n(tail_.data() + offset, p - j, column);
+                column[0] += damping;
+                for (int k = 0; k < m; ++k)
+                {
+                    const double *previous = border_.data() + k * stride + j;
+                    subtractColumn(column, previous, p - j, previous[0]);
+                }
+                for (int k = 0; k < j; ++k)
+                {
+                    const double *previous = schur_.data() + k * stride + j;
+                    subtractColumn(column, previous, p - j, previous[0]);
+                }
+                if (!(column[0] > 0.0) || !std::isfinite(column[0]))
+                {
+                    return false;
+                }
+                column[0] = std::sqrt(column[0]);
+                for (int i = 1; i < p - j; ++i)
+                {
+                    column[i] /= column[0];
                 }
             }
             return true;
@@ -208,49 +264,57 @@ namespace SplineTrajectory
                 return false;
             }
 
-            // Forward substitution, then the dense tail solve and back substitution.
+            // Forward substitution updates each contiguous column below its pivot.
             step = rhs;
-            auto tail = step.tail(p);
-            for (int i = 0; i < m; ++i)
+            double *values = step.data();
+            double *tail = p > 0 ? values + m : nullptr;
+            const Eigen::Index stride = lower_.outerStride();
+            for (int j = 0; j < m; ++j)
             {
-                for (int k = std::max(0, i - b); k < i; ++k)
+                const double *column = lower_.data() + j * stride;
+                const double value = values[j] / column[0];
+                values[j] = value;
+                subtractColumn(values + j + 1, column + 1, std::min(b, m - 1 - j), value);
+                if (p > 0)
                 {
-                    step(i) -= lower_(i - k, k) * step(k);
-                }
-                step(i) /= lower_(0, i);
-                for (int t = 0; t < p; ++t)
-                {
-                    tail(t) -= border_(t, i) * step(i);
+                    subtractColumn(tail, border_.data() + Eigen::Index(j) * p, p, value);
                 }
             }
-            for (int i = 0; i < p; ++i)
+            for (int j = 0; j < p; ++j)
             {
-                for (int k = 0; k < i; ++k)
-                {
-                    tail(i) -= schur_(i, k) * tail(k);
-                }
-                tail(i) /= schur_(i, i);
+                const double *column = schur_.data() + Eigen::Index(j) * p;
+                tail[j] /= column[j];
+                subtractColumn(tail + j + 1, column + j + 1, p - j - 1, tail[j]);
             }
-            for (int i = p - 1; i >= 0; --i)
+            // Transposed solves read the same slices in ascending row order.
+            for (int j = p - 1; j >= 0; --j)
             {
-                for (int k = i + 1; k < p; ++k)
+                const double *column = schur_.data() + Eigen::Index(j) * p;
+                double value = tail[j];
+                for (int i = j + 1; i < p; ++i)
                 {
-                    tail(i) -= schur_(k, i) * tail(k);
+                    value -= column[i] * tail[i];
                 }
-                tail(i) /= schur_(i, i);
+                tail[j] = value / column[j];
             }
-            for (int i = m - 1; i >= 0; --i)
+            for (int j = m - 1; j >= 0; --j)
             {
-                const int last = i + std::min(b, m - 1 - i);
-                for (int k = i + 1; k <= last; ++k)
+                const double *column = lower_.data() + j * stride;
+                const int count = std::min(b, m - 1 - j);
+                double value = values[j];
+                for (int i = 1; i <= count; ++i)
                 {
-                    step(i) -= lower_(k - i, i) * step(k);
+                    value -= column[i] * values[j + i];
                 }
-                for (int t = 0; t < p; ++t)
+                if (p > 0)
                 {
-                    step(i) -= border_(t, i) * tail(t);
+                    const double *border = border_.data() + Eigen::Index(j) * p;
+                    for (int t = 0; t < p; ++t)
+                    {
+                        value -= border[t] * tail[t];
+                    }
                 }
-                step(i) /= lower_(0, i);
+                values[j] = value / column[0];
             }
             return detail::allFinite(step);
         }
@@ -330,6 +394,8 @@ namespace SplineTrajectory
          * @param[in,out] x Finite initial guess, overwritten only on accepted steps.
          * @param eval Callable (x, need_model, cost, gradient, model) returning Status.
          *       Reset and assemble the model when requested. Leave it unchanged on trials.
+         *       After acceptance the next model call receives the accepted cost and gradient.
+         *       An evaluator that captured trial curvature may then assemble only the model.
          *       NumericalFailure rejects a trial. Other errors propagate immediately.
          * @param opts Solver settings. A matching repeat solve reuses all storage.
          * @param[out] result Optional diagnostics. Check reason to distinguish convergence
@@ -435,6 +501,8 @@ namespace SplineTrajectory
                                 cost <= report.cost + opts.armijo * alpha * slope)
                             {
                                 x.swap(trial_);
+                                gradient_.swap(trial_gradient_);
+                                report.cost = cost;
                                 ++report.iterations;
                                 damping = std::max(damping * opts.damping_shrink, 1e-12);
                                 accepted = true;

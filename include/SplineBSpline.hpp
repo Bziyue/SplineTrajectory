@@ -38,6 +38,7 @@
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <variant>
 #include <vector>
 
 namespace SplineTrajectory
@@ -129,6 +130,7 @@ namespace SplineTrajectory
     /** @brief Unweighted integrand and partials, reset before each callback.
      * @note The basis differentiates the integration measure and the sampled state.
      *       Set trajectory_time only for explicit time dependence of the integrand.
+     *       Only entries below each term count are valid. Appending replaces the full slot.
      */
     template <int DIM>
     struct BSplineSampleOutput
@@ -139,6 +141,67 @@ namespace SplineTrajectory
         double trajectory_time = 0.0;
         std::array<BSplineCurvatureTerm<DIM>, kCapacity> terms;
         int term_count = 0;
+
+        using Vector = Eigen::Matrix<double, DIM, 1>;
+
+        /** @brief A residual depending on a single physical derivative and optionally on time. */
+        struct DerivativeTerm
+        {
+            int order;
+            double weight;
+            Vector normal;
+            double trajectory_time;
+        };
+
+        /** @brief Equal independent curvature in every coordinate of one state row. */
+        struct IsotropicTerm
+        {
+            int order;
+            double weight;
+        };
+
+        std::array<DerivativeTerm, kCapacity> derivative_terms{};
+        int derivative_term_count = 0;
+        std::array<IsotropicTerm, kCapacity> isotropic_terms{};
+        int isotropic_term_count = 0;
+
+        /** @brief Add weight * normal * normal^T in one state row, with an explicit time partial.
+         * @param order Physical derivative order in [0, 3].
+         * @param weight Nonnegative residual curvature before quadrature weighting.
+         * @param normal Partial of the scalar residual with respect to this derivative.
+         * @param time_partial Explicit partial of the residual in physical seconds.
+         */
+        Status addDerivativeCurvature(int order, double weight, const Vector &normal, double time_partial = 0.0)
+        {
+            if (order < 0 || order > 3 || !(weight >= 0.0) || !std::isfinite(weight) ||
+                !std::isfinite(time_partial) || !detail::allFinite(normal))
+            {
+                return {ErrorCode::InvalidInput, "Invalid single-derivative curvature"};
+            }
+            if (derivative_term_count < 0 || derivative_term_count >= kCapacity)
+            {
+                return {ErrorCode::ResourceLimit, "Too many single-derivative curvature terms"};
+            }
+            derivative_terms[derivative_term_count++] = {order, weight, normal, time_partial};
+            return Status::success();
+        }
+
+        /** @brief Add weight times the identity in derivative row order (0 through 3).
+         * @note Equivalent to DIM independent unit normals, including their time pullbacks.
+         */
+        Status addIsotropicCurvature(int order, double weight)
+        {
+            if (order < 0 || order > 3 || !(weight >= 0.0) || !std::isfinite(weight))
+            {
+                return {ErrorCode::InvalidInput, "Invalid isotropic curvature"};
+            }
+            if (isotropic_term_count < 0 || isotropic_term_count >= kCapacity)
+            {
+                return {ErrorCode::ResourceLimit, "Too many isotropic curvature terms"};
+            }
+            isotropic_terms[isotropic_term_count++] = {order, weight};
+            return Status::success();
+        }
 
         /** @brief Append one active residual Jacobian to inline storage. */
         Status addCurvature(double weight, const BSplineState<DIM> &jacobian, double time_partial = 0.0)
@@ -297,6 +360,54 @@ namespace SplineTrajectory
         std::vector<std::array<Weights, S>> energy_rows_;
         std::vector<Weights> energy_band_;
         Matrix controls_, gc_;
+
+        using GeneralTerm = BSplineCurvatureTerm<DIM>;
+        using DerivativeTerm = typename Output::DerivativeTerm;
+        using IsotropicTerm = typename Output::IsotropicTerm;
+
+        struct TimeScale
+        {
+            double scale;
+            double ds;
+            std::array<double, 4> powers;
+
+            TimeScale(double value, double derivative) : scale(value), ds(derivative)
+            {
+                const double inverse = 1.0 / value;
+                powers = {1.0, inverse, inverse * inverse, inverse * inverse * inverse};
+            }
+        };
+
+        /** @brief One ordered stream preserves the scatter order across all three term types. */
+        struct CapturedTerm
+        {
+            int node;
+            std::variant<IsotropicTerm, DerivativeTerm, GeneralTerm> term;
+        };
+
+        /** @brief Snapshot of the projections needed by a later model assembly.
+         * @note No control or sample projection is repeated. Only active states are written.
+         */
+        struct Capture
+        {
+            bool valid = false;
+            TimeScale time{1.0, 0.0};
+            BoundaryRows boundary;
+            Matrix energy_values;
+            SplineVector<State> states;
+            SplineVector<CapturedTerm> terms;
+            std::size_t count = 0;
+
+            template <class Term>
+            void append(int index, const Term &term)
+            {
+                auto &entry = terms[count++];
+                entry.node = index;
+                entry.term = term;
+            }
+        };
+
+        Capture captured_;
 
         int bandSize() const noexcept
         {
@@ -607,6 +718,7 @@ namespace SplineTrajectory
                        const BoundaryConditions<DIM> &boundary = {}, const BSplineOptions &options = {},
                        double start_time = 0.0)
         {
+            captured_.valid = false;
             n_ = 0;
             if (num_segments < 1 || options.integration_steps < 1 ||
                 !std::isfinite(total_duration) || total_duration <= 0.0 || !std::isfinite(start_time) ||
@@ -701,12 +813,23 @@ namespace SplineTrajectory
             }
             gc_.resize(num_segments + DEGREE, DIM);
             n_ = num_segments;
-            const Status status = prepareNodes();
-            if (!status)
+            if (const Status status = prepareNodes(); !status)
             {
                 n_ = 0;
+                return status;
             }
-            return status;
+            if (nodes_.size() > captured_.terms.max_size() / 4)
+            {
+                n_ = 0;
+                return {ErrorCode::ResourceLimit, "Capture buffer exceeds supported size"};
+            }
+            captured_.terms.resize(4 * nodes_.size());
+            captured_.states.resize(nodes_.size());
+            if (options.optimize_time && options.energy_weight > 0.0)
+            {
+                captured_.energy_values.resize(n_ * S, DIM);
+            }
+            return Status::success();
         }
 
         /** @brief Use the input duration sum and, unless overridden, its relative lengths.
@@ -714,6 +837,7 @@ namespace SplineTrajectory
          */
         Status prepare(const SplineInput<DIM> &input, BSplineOptions options = {})
         {
+            captured_.valid = false;
             n_ = 0;
             if (input.durations.empty() || input.durations.size() > std::numeric_limits<int>::max())
             {
@@ -1002,151 +1126,208 @@ namespace SplineTrajectory
             return evaluateImpl<Model>(x, cb, out_cost, out_grad, &model);
         }
 
+        /** @brief Evaluate a trial and retain its active curvature without assembling a model.
+         * @note Same callback and outputs as evaluate(). Preparation reserves four terms per
+         *       quadrature node, shared across nodes and term types. Exhaustion returns ResourceLimit.
+         *       A new capture attempt or prepare() invalidates the preceding capture.
+         *       Ordinary evaluations and exports leave a successful snapshot unchanged.
+         */
+        template <class Callback>
+        Status evaluateCapture(const Eigen::VectorXd &x, Callback &&cb, double &out_cost, Eigen::VectorXd &out_grad)
+        {
+            captured_.valid = false;
+            captured_.count = 0;
+            return evaluateImpl<void, true>(x, cb, out_cost, out_grad, nullptr);
+        }
+
+        /** @brief Assemble the last successfully captured trial without invoking a callback.
+         * @tparam Model Same protocol as evaluateWithModel(). Matching storage is reused.
+         * @return InvalidState if no successful capture is available. May be called repeatedly.
+         */
+        template <class Model>
+        Status assembleCapturedModel(Model &model) const
+        {
+            if (!isPrepared() || !captured_.valid)
+            {
+                return {ErrorCode::InvalidState, "No captured B-spline evaluation"};
+            }
+            model.reset(bandSize(), halfBandwidth(), options_.optimize_time ? 1 : 0);
+            const auto &time = captured_.time;
+            if (options_.energy_weight > 0.0)
+            {
+                const double weight = options_.energy_weight * std::pow(time.scale, -DEGREE);
+                addEnergyBand(weight, model);
+                if (options_.optimize_time)
+                {
+                    for (int segment = 0; segment < n_; ++segment)
+                    {
+                        for (int r = 0; r < S; ++r)
+                        {
+                            addEnergyTail(segment, energy_rows_[segment][r], captured_.energy_values.row(segment * S + r),
+                                          captured_.boundary, time, weight, model);
+                        }
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < captured_.count; ++i)
+            {
+                const auto &record = captured_.terms[i];
+                const auto &node = nodes_[record.node];
+                const auto &state = captured_.states[record.node];
+                std::visit([&](const auto &term)
+                {
+                    addCurvature(node, state, time, captured_.boundary, term, model);
+                }, record.term);
+            }
+            return Status::success();
+        }
+
     private:
         static bool sameDuration(double a, double b)
         {
             return std::abs(a - b) <= 32.0 * std::numeric_limits<double>::epsilon() * std::max(a, b);
         }
 
-        /** @brief Project a normalized derivative row using local differences. */
-        RowVector project(int segment, const Weights &row, bool position) const
+        /** @brief Share each local control difference across all four derivative rows. */
+        State projectState(const Node &node, const TimeScale &time) const
         {
-            const auto origin = controls_.row(segment + S - 1);
-            RowVector value = RowVector::Zero();
+            const RowVector origin = controls_.row(node.segment + S - 1);
+            State state = State::Zero();
             for (int i = 0; i <= DEGREE; ++i)
             {
-                value += row[i] * (controls_.row(segment + i) - origin);
+                const RowVector delta = controls_.row(node.segment + i) - origin;
+                for (int r = 0; r < 4; ++r)
+                {
+                    state.row(r) += node.basis[r][i] * delta;
+                }
             }
-            if (position)
+            state.row(0) += origin;
+            for (int r = 1; r < 4; ++r)
             {
-                value += origin;
+                state.row(r) *= time.powers[r];
             }
-            return value;
+            return state;
         }
 
         /** @brief Project just the moving clamps onto one normalized derivative row. */
-        RowVector boundaryPartial(int segment, const Weights &row) const
+        RowVector boundaryPartial(int segment, const Weights &row, const BoundaryRows &boundary) const
         {
             RowVector partial = RowVector::Zero();
-            for (int i = 0; i <= DEGREE; ++i)
+            const int stop = S + numFreeControls();
+            for (int i = 0; i < S - segment; ++i)
             {
-                const int index = segment + i;
-                if (index < S)
-                {
-                    partial += row[i] * boundary_derivative_.row(index);
-                }
-                else if (index >= S + numFreeControls())
-                {
-                    partial += row[i] * boundary_derivative_.row(index - numFreeControls());
-                }
+                partial += row[i] * boundary.row(segment + i);
+            }
+            for (int i = std::max(0, stop - segment); i <= DEGREE; ++i)
+            {
+                partial += row[i] * boundary.row(segment + i - numFreeControls());
             }
             return partial;
         }
 
-        /** @brief Pull back sqrt(weight) s^(-degree/2) L P(s), where L^T L = K. */
+        /** @brief Exact free-control block of the energy Hessian. */
         template <class Model>
-        double accumulateEnergy(double scale, double ds, Model *model)
+        void addEnergyBand(double weight, Model &model) const
+        {
+            const int stop = S + numFreeControls();
+            for (int j = S; j < stop; ++j)
+            {
+                for (int i = j; i <= std::min(j + DEGREE, stop - 1); ++i)
+                {
+                    const double h = 2.0 * weight * energy_band_[j][i - j];
+                    for (int d = 0; d < DIM; ++d)
+                    {
+                        model.addBandLower((i - S) * DIM + d, (j - S) * DIM + d, h);
+                    }
+                }
+            }
+        }
+
+        /** @brief Pull back the time column of sqrt(weight) s^(-degree/2) L P(s). */
+        template <class Model>
+        void addEnergyTail(int segment, const Weights &row, const RowVector &value, const BoundaryRows &boundary,
+                           const TimeScale &time, double weight, Model &model) const
+        {
+            RowVector partial = (-0.5 * DEGREE / time.scale) * value;
+            if (moving_)
+            {
+                partial += boundaryPartial(segment, row, boundary);
+            }
+            partial *= time.ds;
+            model.addTailLower(0, 0, 2.0 * weight * partial.squaredNorm());
+            const int stop = std::min(segment + DEGREE + 1, S + numFreeControls());
+            for (int j = std::max(segment, S); j < stop; ++j)
+            {
+                const double factor = 2.0 * weight * row[j - segment];
+                for (int d = 0; d < DIM; ++d)
+                {
+                    model.addTailCross(0, (j - S) * DIM + d, factor * partial(d));
+                }
+            }
+        }
+
+        /** @brief Share the energy projections between first derivatives and optional curvature. */
+        template <bool Record, class Model>
+        double accumulateEnergy(const TimeScale &time, Model *model)
         {
             if (options_.energy_weight == 0.0)
             {
                 return 0.0;
             }
-            const double weight = options_.energy_weight * std::pow(scale, -DEGREE);
-            const int stop = S + numFreeControls();
+            const double weight = options_.energy_weight * std::pow(time.scale, -DEGREE);
             if constexpr (!std::is_void_v<Model>)
             {
-                for (int j = S; j < stop; ++j)
-                {
-                    for (int i = j; i <= std::min(j + DEGREE, stop - 1); ++i)
-                    {
-                        const double h = 2.0 * weight * energy_band_[j][i - j];
-                        for (int d = 0; d < DIM; ++d)
-                        {
-                            model->addBandLower((i - S) * DIM + d, (j - S) * DIM + d, h);
-                        }
-                    }
-                }
+                addEnergyBand(weight, *model);
             }
             double sum = 0.0;
             for (int segment = 0; segment < n_; ++segment)
             {
-                for (const auto &row : energy_rows_[segment])
+                const RowVector origin = controls_.row(segment + S - 1);
+                for (int r = 0; r < S; ++r)
                 {
-                    const RowVector value = project(segment, row, false);
+                    const auto &row = energy_rows_[segment][r];
+                    RowVector value = RowVector::Zero();
+                    for (int i = 0; i <= DEGREE; ++i)
+                    {
+                        value += row[i] * (controls_.row(segment + i) - origin);
+                    }
                     sum += value.squaredNorm();
                     for (int j = 0; j <= DEGREE; ++j)
                     {
                         gc_.row(segment + j) += (2.0 * weight * row[j]) * value;
                     }
-                    if constexpr (!std::is_void_v<Model>)
+                    if (!options_.optimize_time)
                     {
-                        if (!options_.optimize_time)
-                        {
-                            continue;
-                        }
-                        RowVector partial = (-0.5 * DEGREE / scale) * value;
-                        if (moving_)
-                        {
-                            partial += boundaryPartial(segment, row);
-                        }
-                        partial *= ds;
-                        model->addTailLower(0, 0, 2.0 * weight * partial.squaredNorm());
-                        for (int j = std::max(segment, S); j < std::min(segment + DEGREE + 1, stop); ++j)
-                        {
-                            for (int d = 0; d < DIM; ++d)
-                            {
-                                model->addTailCross(0, (j - S) * DIM + d,
-                                                    2.0 * weight * row[j - segment] * partial(d));
-                            }
-                        }
+                        continue;
+                    }
+                    if constexpr (Record)
+                    {
+                        captured_.energy_values.row(segment * S + r) = value;
+                    }
+                    else if constexpr (!std::is_void_v<Model>)
+                    {
+                        addEnergyTail(segment, row, value, boundary_derivative_, time, weight, *model);
                     }
                 }
             }
             return weight * sum;
         }
 
-        /** @brief Scatter one local Jacobian outer product, including the moving endpoints. */
+        /** @brief Scatter a rank-one update in storage-column order for contiguous band writes. */
         template <class Model>
-        void addCurvature(const Node &node, const State &state, const std::array<double, 4> &powers,
-                          double scale, double ds, const BSplineCurvatureTerm<DIM> &term, Model &model) const
+        void scatterNormal(int base, int count, const double *jacobian, double weight, double tpart,
+                           Model &model) const
         {
-            const int first = std::max(S, node.segment);
-            const int stop = std::min(S + numFreeControls(), node.segment + DEGREE + 1);
-            const int base = (first - S) * DIM;
-            const double weight = node.weight * scale * term.weight;
-            std::array<double, (DEGREE + 1) * DIM> jacobian{};
-            double tpart = term.trajectory_time * node.time;
-            for (int r = 0; r < 4; ++r)
+            for (int j = 0; j < count; ++j)
             {
-                const auto partial = term.jacobian.row(r);
-                for (int j = first; j < stop; ++j)
+                const double value = weight * jacobian[j];
+                for (int i = j; i < count; ++i)
                 {
-                    const double entry = powers[r] * node.basis[r][j - node.segment];
-                    for (int d = 0; d < DIM; ++d)
-                    {
-                        jacobian[(j - first) * DIM + d] += entry * partial(d);
-                    }
+                    model.addBandLower(base + i, base + j, value * jacobian[i]);
                 }
                 if (options_.optimize_time)
                 {
-                    tpart -= (r / scale) * partial.dot(state.row(r));
-                    if (moving_)
-                    {
-                        tpart += powers[r] * partial.dot(boundaryPartial(node.segment, node.basis[r]));
-                    }
-                }
-            }
-            tpart *= ds;
-            for (int i = 0; i < (stop - first) * DIM; ++i)
-            {
-                const double value = weight * jacobian[i];
-                for (int j = 0; j <= i; ++j)
-                {
-                    model.addBandLower(base + i, base + j, value * jacobian[j]);
-                }
-                if (options_.optimize_time)
-                {
-                    model.addTailCross(0, base + i, value * tpart);
+                    model.addTailCross(0, base + j, value * tpart);
                 }
             }
             if (options_.optimize_time)
@@ -1155,30 +1336,213 @@ namespace SplineTrajectory
             }
         }
 
-        /** @brief Accumulate unweighted sample partials before the shared boundary pullback. */
-        template <class Model, class Callback>
-        Status integrate(Callback &cb, double scale, double ds, double &cost, double &scale_grad, Model *model)
+        /** @brief Add one nonzero state row to a scalar residual's time partial. */
+        template <class Normal>
+        void addTimePartial(const Node &node, const State &state, const TimeScale &time, const BoundaryRows &boundary,
+                            int r, const Normal &normal, double &tpart) const
         {
-            const double inverse = 1.0 / scale;
-            const std::array<double, 4> powers{1.0, inverse, inverse * inverse, inverse * inverse * inverse};
+            tpart -= (r / time.scale) * normal.dot(state.row(r));
+            if (moving_)
+            {
+                tpart += time.powers[r] * normal.dot(boundaryPartial(node.segment, node.basis[r], boundary));
+            }
+        }
+
+        /** @brief General residual coupling any subset of position through jerk. */
+        template <class Model>
+        void addCurvature(const Node &node, const State &state, const TimeScale &time, const BoundaryRows &boundary,
+                          const GeneralTerm &term, Model &model) const
+        {
+            const int first = std::max(S, node.segment);
+            const int stop = std::min(S + numFreeControls(), node.segment + DEGREE + 1);
+            std::array<double, (DEGREE + 1) * DIM> jacobian{};
+            double tpart = term.trajectory_time * node.time;
+            for (int r = 0; r < 4; ++r)
+            {
+                const auto partial = term.jacobian.row(r);
+                if ((partial.array() == 0.0).all())
+                {
+                    continue;
+                }
+                for (int j = first; j < stop; ++j)
+                {
+                    const double entry = time.powers[r] * node.basis[r][j - node.segment];
+                    for (int d = 0; d < DIM; ++d)
+                    {
+                        jacobian[(j - first) * DIM + d] += entry * partial(d);
+                    }
+                }
+                if (options_.optimize_time)
+                {
+                    addTimePartial(node, state, time, boundary, r, partial, tpart);
+                }
+            }
+            scatterNormal((first - S) * DIM, (stop - first) * DIM, jacobian.data(),
+                          node.weight * time.scale * term.weight, tpart * time.ds, model);
+        }
+
+        /** @brief Single-row residual, with no zero filling or scans of the other state rows. */
+        template <class Model>
+        void addCurvature(const Node &node, const State &state, const TimeScale &time, const BoundaryRows &boundary,
+                          const DerivativeTerm &term, Model &model) const
+        {
+            const int first = std::max(S, node.segment);
+            const int stop = std::min(S + numFreeControls(), node.segment + DEGREE + 1);
+            const int r = term.order;
+            std::array<double, (DEGREE + 1) * DIM> jacobian;
+            for (int j = first; j < stop; ++j)
+            {
+                const double entry = time.powers[r] * node.basis[r][j - node.segment];
+                for (int d = 0; d < DIM; ++d)
+                {
+                    jacobian[(j - first) * DIM + d] = entry * term.normal(d);
+                }
+            }
+            double tpart = term.trajectory_time * node.time;
+            if (options_.optimize_time)
+            {
+                addTimePartial(node, state, time, boundary, r, term.normal, tpart);
+            }
+            scatterNormal((first - S) * DIM, (stop - first) * DIM, jacobian.data(),
+                          node.weight * time.scale * term.weight, tpart * time.ds, model);
+        }
+
+        /** @brief Each control pair contributes a scalar times the spatial identity. */
+        template <class Model>
+        void addCurvature(const Node &node, const State &state, const TimeScale &time, const BoundaryRows &boundary,
+                          const IsotropicTerm &term, Model &model) const
+        {
+            const int first = std::max(S, node.segment);
+            const int stop = std::min(S + numFreeControls(), node.segment + DEGREE + 1);
+            const int r = term.order;
+            const double weight = node.weight * time.scale * term.weight;
+            const auto &row = node.basis[r];
+            Weights entries;
+            for (int j = first; j < stop; ++j)
+            {
+                entries[j - first] = time.powers[r] * row[j - node.segment];
+            }
+            for (int j = first; j < stop; ++j)
+            {
+                const double factor = weight * entries[j - first];
+                for (int i = j; i < stop; ++i)
+                {
+                    const double value = factor * entries[i - first];
+                    for (int d = 0; d < DIM; ++d)
+                    {
+                        model.addBandLower((i - S) * DIM + d, (j - S) * DIM + d, value);
+                    }
+                }
+            }
+            if (!options_.optimize_time)
+            {
+                return;
+            }
+            RowVector tpart = (-r / time.scale) * state.row(r);
+            if (moving_)
+            {
+                tpart += time.powers[r] * boundaryPartial(node.segment, row, boundary);
+            }
+            tpart *= time.ds;
+            for (int j = first; j < stop; ++j)
+            {
+                const double factor = weight * entries[j - first];
+                for (int d = 0; d < DIM; ++d)
+                {
+                    model.addTailCross(0, (j - S) * DIM + d, factor * tpart(d));
+                }
+            }
+            for (int d = 0; d < DIM; ++d)
+            {
+                model.addTailLower(0, 0, weight * tpart(d) * tpart(d));
+            }
+        }
+
+        /** @brief Check the active prefixes, then capture or scatter them in the same order. */
+        template <bool Record, class Model>
+        Status processTerms(int index, const State &state, const TimeScale &time, const Output &output, Model *model)
+        {
+            const int count = output.term_count + output.derivative_term_count + output.isotropic_term_count;
+            if (count == 0)
+            {
+                return Status::success();
+            }
+            if constexpr (Record)
+            {
+                if (static_cast<std::size_t>(count) > captured_.terms.size() - captured_.count)
+                {
+                    return {ErrorCode::ResourceLimit, "B-spline curvature capture buffer full", index};
+                }
+                captured_.states[index] = state;
+            }
+            const auto consume = [&](const auto &term)
+            {
+                if constexpr (Record)
+                {
+                    captured_.append(index, term);
+                }
+                else
+                {
+                    addCurvature(nodes_[index], state, time, boundary_derivative_, term, *model);
+                }
+            };
+            for (int i = 0; i < output.term_count; ++i)
+            {
+                const auto &term = output.terms[i];
+                if (!std::isfinite(term.weight) || term.weight < 0.0 ||
+                    !detail::allFinite(term.jacobian) || !std::isfinite(term.trajectory_time))
+                {
+                    return {ErrorCode::InvalidInput, "Invalid sample curvature", index};
+                }
+                consume(term);
+            }
+            for (int i = 0; i < output.derivative_term_count; ++i)
+            {
+                const auto &term = output.derivative_terms[i];
+                if (term.order < 0 || term.order > 3 || !std::isfinite(term.weight) || term.weight < 0.0 ||
+                    !detail::allFinite(term.normal) || !std::isfinite(term.trajectory_time))
+                {
+                    return {ErrorCode::InvalidInput, "Invalid single-derivative curvature", index};
+                }
+                consume(term);
+            }
+            for (int i = 0; i < output.isotropic_term_count; ++i)
+            {
+                const auto &term = output.isotropic_terms[i];
+                if (term.order < 0 || term.order > 3 || !std::isfinite(term.weight) || term.weight < 0.0)
+                {
+                    return {ErrorCode::InvalidInput, "Invalid isotropic curvature", index};
+                }
+                consume(term);
+            }
+            return Status::success();
+        }
+
+        /** @brief Accumulate unweighted sample partials before the shared boundary pullback. */
+        template <bool Record, class Model, class Callback>
+        Status integrate(Callback &cb, const TimeScale &time, double &cost, double &scale_grad, Model *model)
+        {
+            Output output;
             for (int index = 0; index < quadratureNodeCount(); ++index)
             {
                 const auto &node = nodes_[index];
-                const double weight = node.weight * scale;
+                const double weight = node.weight * time.scale;
                 const BSplineSampleInfo info{index, node.segment, node.step, node.alpha,
-                                             options_.ratios[node.segment] * scale,
-                                             start_time_ + scale * node.time, weight};
-                State state;
-                for (int r = 0; r < 4; ++r)
-                {
-                    state.row(r) = powers[r] * project(node.segment, node.basis[r], r == 0);
-                }
+                                             options_.ratios[node.segment] * time.scale,
+                                             start_time_ + time.scale * node.time, weight};
+                const State state = projectState(node, time);
                 if (!detail::allFinite(state) || !std::isfinite(info.trajectory_time))
                 {
                     return {ErrorCode::NumericalFailure, "Nonfinite sample state", index};
                 }
-                Output output;
-                if (Status status = cb(info, static_cast<const State &>(state), output); !status)
+                // Only the counted prefixes are live. Appending overwrites each reused slot.
+                output.cost = 0.0;
+                output.grad.setZero();
+                output.trajectory_time = 0.0;
+                output.term_count = 0;
+                output.derivative_term_count = 0;
+                output.isotropic_term_count = 0;
+                if (Status status = cb(info, state, output); !status)
                 {
                     if (status.index < 0)
                     {
@@ -1191,39 +1555,46 @@ namespace SplineTrajectory
                 {
                     return {ErrorCode::NumericalFailure, "Nonfinite sample output", index};
                 }
-                if (output.term_count < 0 || output.term_count > Output::kCapacity)
+                if (output.term_count < 0 || output.term_count > Output::kCapacity ||
+                    output.derivative_term_count < 0 || output.derivative_term_count > Output::kCapacity ||
+                    output.isotropic_term_count < 0 || output.isotropic_term_count > Output::kCapacity)
                 {
                     return {ErrorCode::ResourceLimit, "Invalid curvature count", index};
                 }
                 cost += weight * output.cost;
-                scale_grad += node.weight * output.cost + weight * node.time * output.trajectory_time;
+                if (options_.optimize_time)
+                {
+                    scale_grad += node.weight * output.cost + weight * node.time * output.trajectory_time;
+                }
                 for (int r = 0; r < 4; ++r)
                 {
-                    scale_grad -= node.weight * r * output.grad.row(r).dot(state.row(r));
+                    const auto partial = output.grad.row(r);
+                    if ((partial.array() == 0.0).all())
+                    {
+                        continue;
+                    }
+                    if (options_.optimize_time && r > 0)
+                    {
+                        scale_grad -= node.weight * r * partial.dot(state.row(r));
+                    }
+                    const double factor = weight * time.powers[r];
                     for (int j = 0; j <= DEGREE; ++j)
                     {
-                        const double factor = weight * powers[r] * node.basis[r][j];
-                        gc_.row(node.segment + j) += factor * output.grad.row(r);
+                        gc_.row(node.segment + j) += (factor * node.basis[r][j]) * partial;
                     }
                 }
-                if constexpr (!std::is_void_v<Model>)
+                if constexpr (Record || !std::is_void_v<Model>)
                 {
-                    for (int i = 0; i < output.term_count; ++i)
+                    if (const Status status = processTerms<Record>(index, state, time, output, model); !status)
                     {
-                        const auto &term = output.terms[i];
-                        if (!std::isfinite(term.weight) || term.weight < 0.0 ||
-                            !detail::allFinite(term.jacobian) || !std::isfinite(term.trajectory_time))
-                        {
-                            return {ErrorCode::InvalidInput, "Invalid sample curvature", index};
-                        }
-                        addCurvature(node, state, powers, scale, ds, term, *model);
+                        return status;
                     }
                 }
             }
             return Status::success();
         }
 
-        template <class Model, class Callback>
+        template <class Model, bool Record = false, class Callback>
         Status evaluateImpl(const Eigen::VectorXd &x, Callback &cb, double &out_cost,
                             Eigen::VectorXd &out_grad, Model *model)
         {
@@ -1245,12 +1616,13 @@ namespace SplineTrajectory
             }
             writeFreeControls(x, controls_);
             gc_.setZero();
-            const double energy = accumulateEnergy(scale, ds, model);
+            const TimeScale time(scale, ds);
+            const double energy = accumulateEnergy<Record>(time, model);
             double cost = energy + options_.duration_weight * (n_ * scale);
             double scale_grad = options_.duration_weight * n_ - DEGREE * energy / scale;
             if constexpr (!std::is_same_v<std::decay_t<Callback>, std::nullptr_t>)
             {
-                if (const Status status = integrate(cb, scale, ds, cost, scale_grad, model); !status)
+                if (const Status status = integrate<Record>(cb, time, cost, scale_grad, model); !status)
                 {
                     return status;
                 }
@@ -1275,6 +1647,15 @@ namespace SplineTrajectory
             {
                 out_grad.setZero();
                 return {ErrorCode::NumericalFailure, "Nonfinite B-spline objective or gradient"};
+            }
+            if constexpr (Record)
+            {
+                captured_.time = time;
+                if (moving_ && options_.optimize_time)
+                {
+                    captured_.boundary = boundary_derivative_;
+                }
+                captured_.valid = true;
             }
             out_cost = cost;
             return Status::success();
