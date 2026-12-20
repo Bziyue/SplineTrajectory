@@ -38,20 +38,12 @@ int main()
         out.grad = 100.0 * residual * jacobian;
         return out.addCurvature(100.0, jacobian);
     };
-    const auto evaluate = [&](const Eigen::VectorXd &candidate, bool need_model, double &cost,
-                              Eigen::VectorXd &gradient, BandedArrowheadMatrix &model)
-    {
-        if (need_model)
-        {
-            return basis.evaluateWithModel(candidate, obstacle, cost, gradient, model);
-        }
-        return basis.evaluate(candidate, obstacle, cost, gradient);
-    };
+    auto objective = makeCapturedBandedObjective(basis, obstacle);
 
     BandedGNSolver solver;
     BandedGNResult result;
     QuinticSpline3D trajectory;
-    if (!solver.solve(x, evaluate, {}, &result) || result.reason == BandedGNStopReason::IterationLimit ||
+    if (!solver.solveStaged(x, objective, {}, result) || !result.converged() ||
         !basis.exportSpline(x, trajectory))
     {
         return 1;

@@ -43,42 +43,38 @@
 
 namespace SplineTrajectory
 {
-    /** @brief Owning polynomial with a runtime coefficient count. */
-    template <int DIM>
-    using PiecewisePolynomial = PPolyND<DIM>;
 
-    /** @brief Quadratic/reciprocal C2 map from the real line to positive seconds. */
-    struct SmoothPositiveTime
+    /** @brief 所有节点和三类曲率项共享一个预分配池。 */
+    struct CurvatureCaptureOptions
     {
-        /** @brief Decode a finite real coordinate. */
-        static double forward(double tau) noexcept
-        {
-            if (tau > 0.0)
-            {
-                return (0.5 * tau + 1.0) * tau + 1.0;
-            }
-            return 1.0 / ((0.5 * tau - 1.0) * tau + 1.0);
-        }
+        std::size_t terms_per_node = 4;
+        bool enabled = true;
 
-        /** @brief Encode a strictly positive duration. */
-        static double inverse(double seconds) noexcept
+        /** @brief 校验启用时的平均容量。
+         * @return 关闭捕获或给出非零预算时为真。
+         */
+        bool isValid() const noexcept
         {
-            if (seconds > 1.0)
-            {
-                return std::sqrt(2.0 * seconds - 1.0) - 1.0;
-            }
-            return 1.0 - std::sqrt(2.0 / seconds - 1.0);
+            return !enabled || terms_per_node > 0;
         }
+    };
 
-        /** @brief Derivative of forward() with respect to its argument. */
-        static double derivative(double tau) noexcept
+    /** @brief 固定拓扑的数值数组负载，不含容器头、分配器或外部模型。 */
+    struct BSplineStorageRequirements
+    {
+        std::size_t basis_bytes = 0;
+        std::size_t evaluation_bytes = 0;
+        std::size_t capture_bytes = 0;
+        std::size_t node_count = 0;
+        std::size_t capture_capacity = 0;
+
+        /** @brief 验证常驻负载及可选捕获的一致性。
+         * @return 非空且容量与捕获存储同步启用时为真。
+         */
+        bool isValid() const noexcept
         {
-            if (tau > 0.0)
-            {
-                return tau + 1.0;
-            }
-            const double value = forward(tau);
-            return (1.0 - tau) * value * value;
+            return basis_bytes && evaluation_bytes && node_count &&
+                   (bool(capture_bytes) == bool(capture_capacity));
         }
     };
 
@@ -94,6 +90,7 @@ namespace SplineTrajectory
         double min_segment_duration = 0.0;
         double energy_weight = 1.0;
         double duration_weight = 0.0;
+        CurvatureCaptureOptions capture{};
     };
 
     /** @brief Merged trapezoidal node. Interior knots belong to the right segment.
@@ -322,7 +319,7 @@ namespace SplineTrajectory
     public:
         static constexpr int DIM = Spline::kDimension;
         static constexpr int DEGREE = Spline::kDegree;
-        static constexpr int S = (DEGREE + 1) / 2;
+        static constexpr int S = Spline::kBoundaryDerivativeOrder + 1;
         static_assert(DIM >= 1 && (DEGREE == 3 || DEGREE == 5 || DEGREE == 7),
                       "Expected a fixed-dimensional cubic, quintic or septic spline");
         using Matrix = typename Spline::WaypointMatrix;
@@ -351,6 +348,7 @@ namespace SplineTrajectory
         double start_time_ = 0.0;
         double fixed_scale_ = 0.0;
         double minimum_scale_ = 0.0;
+        double minimum_ratio_ = 0.0;
         BSplineOptions options_;
         BoundaryConditions<DIM> boundary_;
         std::array<BoundaryRows, S> boundary_coefficients_;
@@ -420,6 +418,10 @@ namespace SplineTrajectory
         }
 
         /** @brief Invert the triangular endpoint derivative matrix by forward substitution.
+         * @param span 从该端点出发的基函数区间。
+         * @param endpoint 已规范化的物理端点导数。
+         * @param end 是否反向处理末端。
+         * @return 成功或奇异边界矩阵错误。
          * @note Column r of the inverse multiplies the physical rth derivative times s^r.
          *       The mirrored end uses (-1)^r to undo the reversal of time.
          */
@@ -449,11 +451,6 @@ namespace SplineTrajectory
                     const int i = end ? DEGREE - r : r;
                     const double sign = (end && j % 2 != 0) ? -1.0 : 1.0;
                     const auto &derivative = *derivatives[j - 1];
-                    if (!detail::allFinite(derivative))
-                    {
-                        return {ErrorCode::InvalidInput, "Nonfinite boundary derivative", j};
-                    }
-                    moving_ = moving_ || (derivative.array() != 0.0).any();
                     boundary_coefficients_[j].row(i) =
                         (sign * static_cast<double>(inverse[r][j])) * derivative.transpose();
                 }
@@ -501,6 +498,8 @@ namespace SplineTrajectory
         }
 
         /** @brief Exact Gram matrix K and its local square root.
+         * @param segment 归一化结距对应的原段号。
+         * @return 局部投影行已准备，或 Gram 矩阵非有限。
          * @note The S-point Gauss rule integrates degree 2(S-1) exactly. Keeping
          *       the factors lets cost and gradient use differences before squaring.
          */
@@ -537,6 +536,10 @@ namespace SplineTrajectory
                 for (int i = 0; i <= DEGREE; ++i)
                 {
                     row[i] = static_cast<double>(factor * derivative[i]);
+                    if (energy_band_.empty())
+                    {
+                        continue;
+                    }
                     for (int j = 0; j <= i; ++j)
                     {
                         double &entry = energy_band_[segment + j][i - j];
@@ -597,6 +600,10 @@ namespace SplineTrajectory
             return Status::success();
         }
 
+        /** @brief 检查决策布局和物理时间范围。
+         * @param x 待解码的决策坐标。
+         * @return 维数、非有限值或段时长错误，成功时允许投影。
+         */
         Status validateDecision(const Eigen::VectorXd &x) const
         {
             if (!isPrepared())
@@ -612,7 +619,8 @@ namespace SplineTrajectory
                 return {ErrorCode::InvalidInput, "Nonfinite B-spline decision"};
             }
             const double scale = timeScale(x);
-            if (!(scale > minimum_scale_) || !std::isfinite(scale * n_))
+            if (!(scale > minimum_scale_) || !(scale * minimum_ratio_ > options_.min_segment_duration) ||
+                !std::isfinite(scale * n_))
             {
                 return {ErrorCode::NumericalFailure, "Unrepresentable time scale"};
             }
@@ -704,6 +712,70 @@ namespace SplineTrajectory
         }
 
     public:
+        /** @brief 估算基函数、求值和可选捕获的数组字节数，无分配。
+         * @param num_segments 正段数。
+         * @param options 求积、权重、时间及捕获选项。
+         * @return 分项负载，或配置、索引、字节数溢出错误。
+         */
+        static StatusOr<BSplineStorageRequirements> storageRequirements(
+            int num_segments, const BSplineOptions &options = {}) noexcept
+        {
+            if (num_segments < 1 || options.integration_steps < 1 || !options.capture.isValid() ||
+                !std::isfinite(options.energy_weight) || options.energy_weight < 0 ||
+                !std::isfinite(options.duration_weight) || options.duration_weight < 0 ||
+                !PositiveDurationMap{options.min_segment_duration}.isValid())
+            {
+                return Status{ErrorCode::InvalidInput, "Invalid B-spline configuration"};
+            }
+            constexpr int limit = std::numeric_limits<int>::max();
+            if (num_segments > limit / (DEGREE + 1) || num_segments > (limit - 1) / DIM ||
+                num_segments > (limit - 1) / options.integration_steps)
+            {
+                return Status{ErrorCode::ResourceLimit, "B-spline dimensions exceed supported indices"};
+            }
+            const std::size_t segments = num_segments;
+            if (!options.ratios.empty() && options.ratios.size() != segments)
+            {
+                return Status{ErrorCode::DimensionMismatch, "Expected one ratio per segment"};
+            }
+            for (double ratio : options.ratios)
+            {
+                if (!(ratio > 0) || !std::isfinite(ratio))
+                {
+                    return Status{ErrorCode::InvalidInput, "Invalid knot ratio"};
+                }
+            }
+
+            // 未加权能量查询使用相同的局部平方根，时间尾块只在加权捕获时保存。
+            BSplineStorageRequirements storage;
+            storage.node_count = segments * options.integration_steps + 1;
+            constexpr auto point = DIM * sizeof(double);
+            using detail::addStorage;
+            if (!addStorage(storage.basis_bytes, segments,
+                            sizeof(double) + sizeof(Span) + sizeof(std::array<Weights, S>)) ||
+                (options.energy_weight > 0 &&
+                 !addStorage(storage.basis_bytes, segments + DEGREE, sizeof(Weights))) ||
+                !addStorage(storage.basis_bytes, storage.node_count, sizeof(Node)) ||
+                !addStorage(storage.evaluation_bytes, segments + DEGREE, 2 * point))
+            {
+                return Status{ErrorCode::ResourceLimit, "B-spline arrays exceed supported size"};
+            }
+            if (!options.capture.enabled)
+            {
+                return storage;
+            }
+            if (!addStorage(storage.capture_capacity, storage.node_count, options.capture.terms_per_node) ||
+                storage.capture_capacity > SplineVector<CapturedTerm>().max_size() ||
+                !addStorage(storage.capture_bytes, storage.capture_capacity, sizeof(CapturedTerm)) ||
+                !addStorage(storage.capture_bytes, storage.node_count, sizeof(State)) ||
+                (options.optimize_time && options.energy_weight > 0 &&
+                 !addStorage(storage.capture_bytes, segments * S, point)))
+            {
+                return Status{ErrorCode::ResourceLimit, "Capture buffer exceeds supported size"};
+            }
+            return storage;
+        }
+
         /** @brief Prepare fixed endpoints, knot ratios, integration and evaluation storage.
          * @param num_segments Positive number N of polynomial spans.
          * @param start Initial position.
@@ -720,24 +792,15 @@ namespace SplineTrajectory
         {
             captured_.valid = false;
             n_ = 0;
-            if (num_segments < 1 || options.integration_steps < 1 ||
-                !std::isfinite(total_duration) || total_duration <= 0.0 || !std::isfinite(start_time) ||
-                !detail::allFinite(start) || !detail::allFinite(end) ||
-                !std::isfinite(options.energy_weight) || options.energy_weight < 0.0 ||
-                !std::isfinite(options.duration_weight) || options.duration_weight < 0.0 ||
-                !std::isfinite(options.min_segment_duration) || options.min_segment_duration < 0.0)
+            const auto storage = storageRequirements(num_segments, options);
+            if (!storage)
             {
-                return {ErrorCode::InvalidInput, "Invalid B-spline configuration"};
+                return storage.status();
             }
-            constexpr int limit = std::numeric_limits<int>::max();
-            if (num_segments > limit / (DEGREE + 1) || num_segments > (limit - 1) / DIM ||
-                num_segments > (limit - 1) / options.integration_steps)
+            if (!std::isfinite(total_duration) || total_duration <= 0.0 || !std::isfinite(start_time) ||
+                !detail::allFinite(start) || !detail::allFinite(end) || !Spline::validateBoundary(boundary))
             {
-                return {ErrorCode::ResourceLimit, "B-spline dimensions exceed supported indices"};
-            }
-            if (!options.ratios.empty() && options.ratios.size() != static_cast<std::size_t>(num_segments))
-            {
-                return {ErrorCode::DimensionMismatch, "Expected one ratio per segment"};
+                return {ErrorCode::InvalidInput, "Invalid B-spline endpoints or time"};
             }
             options_ = options;
             auto &ratios = options_.ratios;
@@ -748,10 +811,6 @@ namespace SplineTrajectory
             long double sum = 0.0L;
             for (int i = 0; i < num_segments; ++i)
             {
-                if (!(ratios[i] > 0.0) || !std::isfinite(ratios[i]))
-                {
-                    return {ErrorCode::InvalidInput, "Ratios must be finite and positive", i};
-                }
                 sum += ratios[i];
             }
             for (double &ratio : ratios)
@@ -763,14 +822,16 @@ namespace SplineTrajectory
                 }
             }
             fixed_scale_ = total_duration / num_segments;
-            minimum_scale_ = options.min_segment_duration / *std::min_element(ratios.begin(), ratios.end());
-            if (!(fixed_scale_ > minimum_scale_))
+            minimum_ratio_ = *std::min_element(ratios.begin(), ratios.end());
+            minimum_scale_ = options.min_segment_duration / minimum_ratio_;
+            if (!(fixed_scale_ > minimum_scale_) ||
+                !(fixed_scale_ * minimum_ratio_ > options.min_segment_duration))
             {
                 return {ErrorCode::InvalidInput, "Segment duration does not exceed its minimum"};
             }
-            boundary_ = boundary;
+            boundary_ = Spline::canonicalBoundary(boundary);
             start_time_ = start_time;
-            moving_ = false;
+            moving_ = !Spline::hasStationaryBoundary(boundary_);
             for (auto &matrix : boundary_coefficients_)
             {
                 matrix.setZero();
@@ -778,29 +839,31 @@ namespace SplineTrajectory
             boundary_coefficients_[0].topRows(S).rowwise() = start.transpose();
             boundary_coefficients_[0].bottomRows(S).rowwise() = end.transpose();
             spans_.resize(num_segments);
-            if (options.energy_weight > 0.0)
+            // 只读能量需要局部投影行，零权重时省去模型的 Gram 带。
+            if (options.energy_weight > 0)
             {
                 energy_band_.assign(num_segments + DEGREE, {});
-                energy_rows_.resize(num_segments);
             }
+            else
+            {
+                std::vector<Weights>().swap(energy_band_);
+            }
+            energy_rows_.resize(num_segments);
             for (int i = 0; i < num_segments; ++i)
             {
                 spans_[i].build(ratios, i);
-                if (options.energy_weight > 0.0)
+                if (const Status status = prepareEnergy(i); !status)
                 {
-                    if (const Status status = prepareEnergy(i); !status)
-                    {
-                        return status;
-                    }
+                    return status;
                 }
             }
             Span reversed;
             reversed.build(ratios, 0, true);
-            if (const Status status = prepareEndpoint(spans_.front(), boundary.start, false); !status)
+            if (const Status status = prepareEndpoint(spans_.front(), boundary_.start, false); !status)
             {
                 return status;
             }
-            if (const Status status = prepareEndpoint(reversed, boundary.end, true); !status)
+            if (const Status status = prepareEndpoint(reversed, boundary_.end, true); !status)
             {
                 return status;
             }
@@ -818,17 +881,20 @@ namespace SplineTrajectory
                 n_ = 0;
                 return status;
             }
-            if (nodes_.size() > captured_.terms.max_size() / 4)
+            // 关闭时释放旧缓冲，不能仅把逻辑长度清零。
+            if (!options.capture.enabled)
             {
-                n_ = 0;
-                return {ErrorCode::ResourceLimit, "Capture buffer exceeds supported size"};
+                SplineVector<CapturedTerm>().swap(captured_.terms);
+                SplineVector<State>().swap(captured_.states);
             }
-            captured_.terms.resize(4 * nodes_.size());
-            captured_.states.resize(nodes_.size());
-            if (options.optimize_time && options.energy_weight > 0.0)
+            else
             {
-                captured_.energy_values.resize(n_ * S, DIM);
+                captured_.terms.resize(storage.value().capture_capacity);
+                captured_.states.resize(nodes_.size());
             }
+            const bool record_energy =
+                options.capture.enabled && options.optimize_time && options.energy_weight > 0;
+            captured_.energy_values.resize(record_energy ? n_ * S : 0, DIM);
             return Status::success();
         }
 
@@ -910,6 +976,115 @@ namespace SplineTrajectory
         /** @brief Prevent dangling views. */
         const std::vector<double> &knotRatios() const && = delete;
 
+        /** @brief 检查时间尾坐标。
+         * @return 已准备且时间自由时为真。
+         */
+        bool optimizesTime() const noexcept
+        {
+            return isPrepared() && options_.optimize_time;
+        }
+
+        /** @brief 读取平均段时长的严格下界。
+         * @return 已准备时返回秒数，否则为零。
+         */
+        double minimumTimeScale() const noexcept
+        {
+            return isPrepared() ? minimum_scale_ : 0;
+        }
+
+        /** @brief 写入平均段时长，不改变自由控制点。非零物理边界可能改变曲线形状。
+         * @param[in,out] variables 匹配布局的决策向量，失败不写入。
+         * @param scale_s 新平均段时长（秒）。
+         * @return 成功或准备、维数、固定时间、下限及数值错误。
+         */
+        Status setTimeScale(Eigen::VectorXd &variables, double scale_s) const noexcept
+        {
+            if (!isPrepared())
+            {
+                return {ErrorCode::NotPrepared, "B-spline not prepared"};
+            }
+            if (!optimizesTime())
+            {
+                return {ErrorCode::InvalidState, "Fixed duration"};
+            }
+            if (variables.size() != decisionSize())
+            {
+                return {ErrorCode::DimensionMismatch, "Incorrect decision size"};
+            }
+            const PositiveDurationMap map{minimum_scale_};
+            const auto encoded = map.inverse(scale_s);
+            if (!encoded)
+            {
+                return encoded.status();
+            }
+            const double decoded = map.forward(encoded.value()).value();
+            if (!std::isfinite(decoded * n_) || !sameDuration(scale_s, decoded) ||
+                !(decoded * minimum_ratio_ > options_.min_segment_duration))
+            {
+                return {ErrorCode::NumericalFailure, "Unrepresentable time scale"};
+            }
+            variables(bandSize()) = encoded.value();
+            return {};
+        }
+
+        /** @brief 仅写入总时长对应的坐标。
+         * @param[in,out] variables 匹配布局的决策向量。
+         * @param duration_s 总秒数。
+         * @return 编码状态，失败不改变输入。
+         */
+        Status setTotalDuration(Eigen::VectorXd &variables, double duration_s) const noexcept
+        {
+            if (!isPrepared())
+            {
+                return {ErrorCode::NotPrepared, "B-spline not prepared"};
+            }
+            return setTimeScale(variables, duration_s / n_);
+        }
+
+        /** @brief 按当前总时长相对缩放。
+         * @param[in,out] variables 匹配布局的决策向量。
+         * @param factor 正倍率。
+         * @return 输入或写入错误时不改变向量。
+         */
+        Status scaleDuration(Eigen::VectorXd &variables, double factor) const noexcept
+        {
+            if (const auto status = validateDecision(variables); !status)
+            {
+                return status;
+            }
+            return setTimeScale(variables, factor * timeScale(variables));
+        }
+
+        /** @brief 向已按当前布局重置的模型追加时间度量，固定时间时无操作。
+         * @param variables 决策向量。
+         * @param weight 非负时间权重。
+         * @param[in,out] model 同布局模型，仅追加时间尾块。
+         * @return 成功或输入、数值错误。度量为 w T (s'/s)²。
+         */
+        template <class Model>
+        Status addDurationMetric(const Eigen::VectorXd &variables, double weight, Model &model) const
+        {
+            if (const auto status = validateDecision(variables); !status)
+            {
+                return status;
+            }
+            if (!(weight >= 0) || !std::isfinite(weight))
+            {
+                return {ErrorCode::InvalidInput, "Invalid duration metric weight"};
+            }
+            if (optimizesTime())
+            {
+                const double relative = timeScaleDerivative(variables) / timeScale(variables);
+                const double metric = weight * totalDuration(variables) * relative * relative;
+                if (!std::isfinite(metric))
+                {
+                    return {ErrorCode::NumericalFailure, "Nonfinite duration metric"};
+                }
+                model.addTailLower(0, 0, metric);
+            }
+            return {};
+        }
+
         /** @brief Mean segment duration in seconds for a prepared-size decision vector. */
         double timeScale(const Eigen::VectorXd &x) const
         {
@@ -952,6 +1127,7 @@ namespace SplineTrajectory
          * @param waypoints Finite positions including the two fixed endpoints.
          * @param total_duration Total seconds, equal to the prepared duration for fixed time.
          * @param[out] out_x Point-major free controls and optional time coordinate.
+         * @return 输入、时间编码或插值求解状态。
          */
         Status fitFromWaypoints(const Matrix &waypoints, double total_duration, Eigen::VectorXd &out_x) const
         {
@@ -977,7 +1153,10 @@ namespace SplineTrajectory
             out_x.resize(decisionSize());
             if (options_.optimize_time)
             {
-                out_x(bandSize()) = SmoothPositiveTime::inverse(scale - minimum_scale_);
+                if (const auto status = setTimeScale(out_x, scale); !status)
+                {
+                    return status;
+                }
             }
             BoundaryRows values;
             boundaryControls(timeScale(out_x), values, nullptr);
@@ -1063,7 +1242,7 @@ namespace SplineTrajectory
         }
 
         /** @brief Write local ascending physical-time powers directly, without an interpolation solve. */
-        Status exportPolynomial(const Eigen::VectorXd &x, PiecewisePolynomial<DIM> &out_poly) const
+        Status exportPolynomial(const Eigen::VectorXd &x, PPolyND<DIM> &out_poly) const
         {
             if (const Status status = validateDecision(x); !status)
             {
@@ -1099,6 +1278,84 @@ namespace SplineTrajectory
             return Status::success();
         }
 
+        /** @brief 返回当前未加权能量，即使目标中的能量权重为零。仅复用独占投影缓冲。
+         * @param variables 决策坐标。
+         * @return 物理能量或输入、数值错误，不修改捕获快照。
+         */
+        StatusOr<double> energy(const Eigen::VectorXd &variables)
+        {
+            if (auto status = validateDecision(variables); !status)
+            {
+                return status;
+            }
+            const double scale = timeScale(variables);
+            projectControls(variables, scale);
+            double sum = 0;
+            for (int segment = 0; segment < n_; ++segment)
+            {
+                const RowVector origin = controls_.row(segment + S - 1);
+                for (const auto &row : energy_rows_[segment])
+                {
+                    sum += energyProjection(segment, row, origin).squaredNorm();
+                }
+            }
+            const double value = scaledEnergy<Spline>(sum, scale);
+            if (!std::isfinite(value))
+            {
+                return Status{ErrorCode::NumericalFailure, "Nonfinite energy"};
+            }
+            return value;
+        }
+
+        /** @brief 按合并接缝的梯形规则只读访问物理状态，独占投影缓冲。
+         * @param variables 决策坐标。
+         * @param[in,out] visitor 同步调用 visitor(info,state)，参数只在回调内有效，返回 Status 或 void。
+         * @return 输入、投影或访问器错误。保留已有捕获快照。
+         */
+        template <class Visitor>
+        Status visitQuadrature(const Eigen::VectorXd &variables, Visitor &&visitor)
+        {
+            if (auto status = validateDecision(variables); !status)
+            {
+                return status;
+            }
+            const TimeScale time(timeScale(variables), timeScaleDerivative(variables));
+            projectControls(variables, time.scale);
+            for (int index = 0; index < quadratureNodeCount(); ++index)
+            {
+                const auto info = sampleInfo(index, time.scale);
+                const State state = projectState(nodes_[index], time);
+                if (!detail::allFinite(state) || !std::isfinite(info.trajectory_time))
+                {
+                    return {ErrorCode::NumericalFailure, "Nonfinite sample state", index};
+                }
+                if constexpr (std::is_void_v<decltype(visitor(info, state))>)
+                {
+                    visitor(info, state);
+                }
+                else if (Status status = visitor(info, state); !status)
+                {
+                    return status;
+                }
+            }
+            return {};
+        }
+
+        /** @brief 使用共享的一阶求值协议。
+         * @param variables 决策坐标。
+         * @param[out] gradient 独占梯度，不能与输入重叠。
+         * @param[in,out] callback 同步借用的节点代价或 nullptr。
+         * @return 代价与状态，失败清零梯度并返回正无穷代价。
+         */
+        template <class Callback>
+        EvaluationResult evaluate(const Eigen::VectorXd &variables, Eigen::VectorXd &gradient,
+                                  Callback &&callback)
+        {
+            EvaluationResult result;
+            result.status = evaluate(variables, callback, result.cost, gradient);
+            return result;
+        }
+
         /** @brief Evaluate cost and exact first derivatives.
          * @param x Finite decision vector of decisionSize() entries.
          * @param cb Callable (const BSplineSampleInfo &, const State &, Output &) -> Status.
@@ -1127,16 +1384,22 @@ namespace SplineTrajectory
         }
 
         /** @brief Evaluate a trial and retain its active curvature without assembling a model.
-         * @note Same callback and outputs as evaluate(). Preparation reserves four terms per
-         *       quadrature node, shared across nodes and term types. Exhaustion returns ResourceLimit.
-         *       A new capture attempt or prepare() invalidates the preceding capture.
-         *       Ordinary evaluations and exports leave a successful snapshot unchanged.
+         * @note Same callback and outputs as evaluate(). Preparation reserves capture.terms_per_node terms
+         * per quadrature node, shared across nodes and term types. Exhaustion returns ResourceLimit. A new
+         * capture attempt or prepare() invalidates the preceding capture. Ordinary evaluations and exports
+         * leave a successful snapshot unchanged.
          */
         template <class Callback>
         Status evaluateCapture(const Eigen::VectorXd &x, Callback &&cb, double &out_cost, Eigen::VectorXd &out_grad)
         {
             captured_.valid = false;
             captured_.count = 0;
+            if (isPrepared() && !options_.capture.enabled)
+            {
+                out_cost = std::numeric_limits<double>::infinity();
+                out_grad.setZero(decisionSize());
+                return {ErrorCode::InvalidState, "Curvature capture disabled"};
+            }
             return evaluateImpl<void, true>(x, cb, out_cost, out_grad, nullptr);
         }
 
@@ -1186,6 +1449,52 @@ namespace SplineTrajectory
         static bool sameDuration(double a, double b)
         {
             return std::abs(a - b) <= 32.0 * std::numeric_limits<double>::epsilon() * std::max(a, b);
+        }
+
+        /** @brief 将自由控制点与由时间决定的端点写入复用缓冲。
+         * @param variables 已验证决策。
+         * @param scale 平均段时长（秒）。
+         */
+        void projectControls(const Eigen::VectorXd &variables, double scale)
+        {
+            if (moving_ && options_.optimize_time)
+            {
+                writeBoundary(scale, controls_, &boundary_derivative_);
+            }
+            writeFreeControls(variables, controls_);
+        }
+
+        /** @brief 生成合并求积点的物理时间和权重。
+         * @param index 节点序号。
+         * @param scale 平均段时长（秒）。
+         * @return 秒制节点元数据。
+         */
+        BSplineSampleInfo sampleInfo(int index, double scale) const
+        {
+            const auto &node = nodes_[index];
+            return {index,
+                    node.segment,
+                    node.step,
+                    node.alpha,
+                    options_.ratios[node.segment] * scale,
+                    start_time_ + scale * node.time,
+                    node.weight * scale};
+        }
+
+        /** @brief 以局部原点消除平移对能量投影的影响。
+         * @param segment 原段索引。
+         * @param row 归一化求积行。
+         * @param origin 局部控制点原点。
+         * @return 未乘物理时间倍率的能量残量。
+         */
+        RowVector energyProjection(int segment, const Weights &row, const RowVector &origin) const
+        {
+            RowVector value = RowVector::Zero();
+            for (int i = 0; i <= DEGREE; ++i)
+            {
+                value += row[i] * (controls_.row(segment + i) - origin);
+            }
+            return value;
         }
 
         /** @brief Share each local control difference across all four derivative rows. */
@@ -1266,7 +1575,11 @@ namespace SplineTrajectory
             }
         }
 
-        /** @brief Share the energy projections between first derivatives and optional curvature. */
+        /** @brief 一阶导数和可选曲率共享能量投影。
+         * @param time 平均秒数、坐标导数和逆幂。
+         * @param[in,out] model 本次借用的模型，仅一阶或捕获时为空。
+         * @return 加权能量。
+         */
         template <bool Record, class Model>
         double accumulateEnergy(const TimeScale &time, Model *model)
         {
@@ -1286,11 +1599,7 @@ namespace SplineTrajectory
                 for (int r = 0; r < S; ++r)
                 {
                     const auto &row = energy_rows_[segment][r];
-                    RowVector value = RowVector::Zero();
-                    for (int i = 0; i <= DEGREE; ++i)
-                    {
-                        value += row[i] * (controls_.row(segment + i) - origin);
-                    }
+                    const RowVector value = energyProjection(segment, row, origin);
                     sum += value.squaredNorm();
                     for (int j = 0; j <= DEGREE; ++j)
                     {
@@ -1518,7 +1827,14 @@ namespace SplineTrajectory
             return Status::success();
         }
 
-        /** @brief Accumulate unweighted sample partials before the shared boundary pullback. */
+        /** @brief 汇总节点偏导，再统一反传边界。
+         * @param[in,out] cb 同步借用的节点目标。
+         * @param time 本轮秒制尺度和导数。
+         * @param[in,out] cost 累计代价。
+         * @param[in,out] scale_grad 对时间尺度的累计偏导。
+         * @param[in,out] model 仅本次借用的模型，一阶或捕获模式为空。
+         * @return 目标、数值或曲率容量错误，正常完成返回成功。
+         */
         template <bool Record, class Model, class Callback>
         Status integrate(Callback &cb, const TimeScale &time, double &cost, double &scale_grad, Model *model)
         {
@@ -1526,10 +1842,8 @@ namespace SplineTrajectory
             for (int index = 0; index < quadratureNodeCount(); ++index)
             {
                 const auto &node = nodes_[index];
-                const double weight = node.weight * time.scale;
-                const BSplineSampleInfo info{index, node.segment, node.step, node.alpha,
-                                             options_.ratios[node.segment] * time.scale,
-                                             start_time_ + time.scale * node.time, weight};
+                const auto info = sampleInfo(index, time.scale);
+                const double weight = info.weight;
                 const State state = projectState(node, time);
                 if (!detail::allFinite(state) || !std::isfinite(info.trajectory_time))
                 {
@@ -1594,6 +1908,14 @@ namespace SplineTrajectory
             return Status::success();
         }
 
+        /** @brief 按编译期模式执行投影、求积和梯度反传。
+         * @param x 有限决策坐标。
+         * @param[in,out] cb 同步目标或 nullptr。
+         * @param[out] out_cost 失败时返回正无穷。
+         * @param[out] out_grad 失败清零的决策梯度。
+         * @param[in,out] model 调用期间借用的模型，一阶或捕获模式为空。
+         * @return 输入、回调或数值错误，成功捕获后方可重放。
+         */
         template <class Model, bool Record = false, class Callback>
         Status evaluateImpl(const Eigen::VectorXd &x, Callback &cb, double &out_cost,
                             Eigen::VectorXd &out_grad, Model *model)
@@ -1610,11 +1932,7 @@ namespace SplineTrajectory
             }
             const double scale = timeScale(x);
             const double ds = timeScaleDerivative(x);
-            if (moving_ && options_.optimize_time)
-            {
-                writeBoundary(scale, controls_, &boundary_derivative_);
-            }
-            writeFreeControls(x, controls_);
+            projectControls(x, scale);
             gc_.setZero();
             const TimeScale time(scale, ds);
             const double energy = accumulateEnergy<Record>(time, model);

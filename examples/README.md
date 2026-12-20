@@ -10,6 +10,7 @@ cmake --build build --target examples --parallel
 ./build/examples/esdf_optimizer
 ./build/examples/dynamics_optimizer
 ./build/examples/convex_hull_optimizer
+./build/examples/bspline_banded_gn
 ```
 
 | Source | Demonstrates |
@@ -21,8 +22,9 @@ cmake --build build --target examples --parallel
 | [dynamics_optimizer.cpp](dynamics_optimizer.cpp) | Time allocation with fixed waypoints and velocity/acceleration limits |
 | [convex_hull_optimizer.cpp](convex_hull_optimizer.cpp) | Bezier control-point bounds with coefficient and time adjoints |
 | [parameterized_optimizer.cpp](parameterized_optimizer.cpp) | Custom coordinate maps, auxiliary variables and an objective gradient check |
+| [bspline_banded_gn.cpp](bspline_banded_gn.cpp) | Free time, local curvature capture and staged banded GN |
 
-The optimization examples use two-dimensional quintic splines and soft penalties.
+The examples use quintic splines in two and three dimensions.
 The library also supports other dimensions and spline families.
 
 ## Add your own objective
@@ -33,7 +35,7 @@ costs, `integral` for pointwise state costs, and `coefficient` for polynomial or
 Both built-in weights default to zero; set `energy_weight` explicitly for smoothness. Each callback adds its partials to
 the supplied gradient; SplineOptimizer handles the interpolation and decision-variable chain.
 
-Each example prepares its optimizer before calling the shared
+The waypoint examples prepare their optimizers before calling the shared
 [L-BFGS driver](support/OptimizationExample.hpp). The driver evaluates `initialGuess()` and
 passes the objective to L-BFGS. It checks the solver status and reevaluates the returned vector
 to verify the cost and restore the accepted polynomial in a single call.

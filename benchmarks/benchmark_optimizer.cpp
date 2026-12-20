@@ -128,7 +128,8 @@ public:
     Eigen::VectorXd initialGuess() const
     {
         Eigen::VectorXd x(pieces + 3*(pieces-1));
-        for (int i=0;i<pieces;++i) x(i)=SplineTrajectory::QuadInvTimeMap{}.inverse(times[i]);
+        for (int i = 0; i < pieces; ++i)
+            x(i) = SplineTrajectory::SmoothPositiveTime{}.inverse(times[i]);
         for (int i=1;i<pieces;++i) x.segment<3>(pieces+3*(i-1))=points.row(i).transpose();
         return x;
     }
@@ -139,7 +140,7 @@ public:
         struct Objective { TimeCost &parameter; IntegralCost &integral; } objective{time_cost, integral_cost};
         return optimizer.evaluate(x, gradient, objective).cost;
 #else
-        SplineTrajectory::QuadInvTimeMap time_map;
+        SplineTrajectory::SmoothPositiveTime time_map;
         for (int i = 0; i < pieces; ++i) times[i] = time_map.forward(x(i));
         for (int i = 1; i < pieces; ++i)
         {

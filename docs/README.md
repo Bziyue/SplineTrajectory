@@ -7,6 +7,7 @@
 | [Architecture](architecture.md) | Header dependencies, solve stages, data ownership and adjoint equations |
 | [Trajectory](trajectory.md) | Construction, sampling, energy and adjoints |
 | [Optimizer](optimizer.md) | Objective stages, parameterization and solver callbacks |
+| [B-splines and banded GN](bspline.md) | Time scale, capture capacity, staged acceptance and diagnostics |
 | [Convex hulls](convex_hull.md) | Bezier bounds, subdivision and gradients |
 | [Examples](../examples/README.md) | Runnable trajectory optimization problems |
 | [Tests](../tests/README.md) | Test suites and commands |

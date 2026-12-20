@@ -24,7 +24,7 @@ Test executables are written to `build/tests/`, examples to `build/examples/`, a
 
 ## Use the library
 
-Copy the three `include/Spline*.hpp` files into your project, or add this repository as a CMake
+Copy the five `include/Spline*.hpp` files into your project, or add this repository as a CMake
 subdirectory and link its interface target:
 
 ```cmake
@@ -35,5 +35,6 @@ target_link_libraries(your_target PRIVATE SplineTrajectory::SplineTrajectory)
 The interface target supplies the headers, Eigen dependency and C++17 requirement.
 Test, example and benchmark options control the repository's own executables.
 
-The examples use the bundled GCOPTER L-BFGS solver; library users can choose their own solver.
+The waypoint examples use a bundled solver. The B-spline example uses the header-only
+banded GN solver. The public headers require only Eigen and the C++ standard library.
 Compile with IEEE NaN/Inf semantics (`-fno-fast-math`) to support finite-value checks.

@@ -3,6 +3,19 @@
 Replace previous API names with the forms below. Cubic, quintic and septic splines retain
 their numerical formulas and separate energy-gradient methods.
 
+## Time, capture and solve reports
+
+| Previous public name or call | Current contract |
+| --- | --- |
+| `QuadInvTimeMap` | Use `SmoothPositiveTime` from the base header, including in derived maps. Use `PositiveDurationMap` for an open floor. |
+| `PiecewisePolynomial<D>` | Use `PPolyND<D>` for runtime coefficient counts. |
+| Ignoring hull or kinematics `prepare` | Check the returned `Status`. The constraint workspace follows the same rule. |
+| `BandedGNResult::evaluations` | Use `objective_evaluations` for sampling, `model_assemblies` for model requests and `line_search_trials` for backtracking. |
+| Replaying captured trials through the basic solver callback | Use `makeCapturedBandedObjective` and `solveStaged` for explicit replay accounting. |
+
+Unused endpoint derivative fields are now stored as zero. Use `copyInput()` for an owning
+snapshot. See the [B-spline protocol](bspline.md) for storage and callback lifetimes.
+
 ## Physical input, gradients and outputs
 
 | Previous API / assumption | Current API / behavior |

@@ -9,7 +9,7 @@ control points. Subdivision and coefficient/duration adjoints are supported. The
 #include "SplineConvexHull.hpp"
 
 SplineTrajectory::ConvexHullWorkspace<3> hull;
-hull.prepare(spline.polynomial(), {SplineTrajectory::Deriv::Pos, 2});
+if (auto status = hull.prepare(spline.polynomial(), {SplineTrajectory::Deriv::Pos, 2}); !status) return status;
 Spline::CoefficientMatrix control_partials(hull.numPieces() * hull.controlsPerPiece(), 3);
 Spline::CoefficientMatrix coefficient_partials(spline.numSegments() * Spline::kCoefficientCount, 3);
 Eigen::VectorXd duration_partials(spline.numSegments());
@@ -49,6 +49,36 @@ doubles. For c ≤ 8 a cached transpose uses the same amount again. Workspaces s
 matrices while their topology is live. Control storage uses segments × L × c × D doubles
 per workspace, in addition to piece metadata and coefficient buffers. Choose a depth that
 fits the application budget. Physical coefficients and time powers must remain representable.
+
+## Storage and numeric checks
+
+Both `storageRequirements(poly, options)` and
+`storageRequirements(segments, coefficient_count, options)` return
+`StatusOr<HullStorageRequirements>`. The query performs checked arithmetic without
+allocating, creating a kernel or locking the cache. It reports the source shape, controls
+per piece, pieces per segment and total pieces.
+
+| Field | Numeric payload |
+| --- | --- |
+| `shared_kernel_bytes` | One cold-cache kernel, including the optional adjoint, factors and leaf offsets |
+| `workspace_bytes` | One instance's controls, metadata, duration scales and normalized derivatives |
+| `preparation_scratch_bytes` | Basis matrix and, for subdivision, restriction and extended-precision matrices |
+
+Count a shared kernel once per live topology. The estimates exclude allocator overhead,
+container and cache bookkeeping, external gradient buffers, other cached kernels and
+implementation-specific matrix multiplication scratch. Allocation failure still propagates.
+
+All three workspaces return `Status` from `prepare`. For trusted input the dense and joint
+workspaces retain the fast `update(poly)` path. `updateChecked(poly)` verifies the prepared
+shape, times, finite coefficients and resulting controls. Failure withdraws the current
+result while preserving the prepared topology. The constraint workspace streams all leaves
+for the same diagnostic and retains no full mesh. A fast update's `isValid()` only indicates
+publication. It does not certify finite arithmetic.
+
+`derivativeNormBound(poly, segment, order)` computes the largest Bernstein control norm
+for one derivative in physical units. It uses fixed-size stack vectors. Orders above the
+degree return zero. The result is a floating-point convex-hull estimate without directed
+rounding guarantees.
 
 ## Piece views and gradients
 
@@ -133,7 +163,7 @@ derivatives, different subdivision depths or sparse adjoints.
 
 ```cpp
 SplineTrajectory::BezierKinematicsWorkspace<3> joint;
-joint.prepare(spline.polynomial(), 1);
+if (auto status = joint.prepare(spline.polynomial(), 1); !status) return status;
 joint.update(spline.polynomial());
 const auto &positions = joint.positions();
 const auto &velocities = joint.velocities();

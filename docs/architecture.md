@@ -1,8 +1,17 @@
 # Library architecture
 
 `SplineTrajectory.hpp` owns the physical representation and the interpolation algorithms.
-`SplineOptimizer.hpp` and `SplineConvexHull.hpp` each include that header. A coefficient
-callback connects the two optional modules through a borrowed gradient view.
+Each extension includes only that public library header. A coefficient callback connects
+`SplineOptimizer.hpp` and `SplineConvexHull.hpp` through a borrowed gradient view.
+`SplineBSpline.hpp` accepts any model implementing the reset and lower-triangle accumulation
+protocol. `SplineBandedGN.hpp` accepts ordinary or staged objectives. The
+[capture adapter](bspline.md#acceptance-and-diagnostics) connects them by template substitution.
+The interpolation factorization and banded arrowhead factorization remain independent.
+
+Both parameterizations use the same time map, effective boundary order, evaluation result
+and finite differences. They retain different quadrature rules. Each waypoint span has
+K + 1 samples. The B-spline basis merges shared knots and evaluates the right-hand state,
+which matters for segment-dependent or discontinuous densities.
 
 ```text
 External solver

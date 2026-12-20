@@ -123,3 +123,67 @@ shifts it without changing local coefficients. `appendRebased(other)` shifts an 
 suffix to the receiver's end, retaining its boundary values. Transforms return `StatusOr<T>`
 or `Status` when they can fail.
 See [numerical notes](numerical_notes.md) for conditioning.
+
+## Physical time and refinement
+
+`spline.copyInput()` owns the original durations, waypoint rows, start time and canonical
+boundary. It requires a valid spline. `Spline::kBoundaryDerivativeOrder` is 1, 2 or 3
+for degree 3, 5 or 7. `validateBoundary` checks only these physical derivatives.
+`canonicalBoundary` clears unused fields, including nonfinite values.
+`hasStationaryBoundary` tests effective derivatives for exact zero.
+`validateDuration(seconds)` checks the reciprocal powers used by that degree.
+A successful precheck cannot guarantee finite coefficients for arbitrary waypoint magnitudes.
+
+`rescaleTime(source, factor, output)` keeps the start time and geometry. It multiplies
+each duration by a positive factor λ and each boundary derivative of order r by
+`derivativeScale(r, λ)`, equal to λ⁻ʳ. The integral changes by λ to the power
+1 − 2m, or −degree. Use `scaledEnergy<Spline>(energy, λ)` for this conversion.
+The input and output spline may be the same object.
+
+```cpp
+auto refined = SplineTrajectory::insertKnots(spline, {{0, 0.25}, {0, 0.75}}, 0.01);
+if (!refined) return refined.status();
+Spline output;
+if (auto status = output.update(refined.value().input); !status) return status;
+auto errors = SplineTrajectory::interpolationResiduals(output);
+if (!errors) return errors.status();
+```
+
+Insertions use original zero-based segment indices and fractions strictly inside (0, 1).
+Order pairs strictly by segment then fraction. Every resulting duration must be positive
+and at least the requested minimum in seconds. The last child uses the remaining time.
+In exact arithmetic, the original minimizer satisfies all added interpolation constraints.
+Reconstruction in floating point depends on the conditioning of the refined mesh.
+
+`RefinedSplineInput<DIM>` maps each original and inserted knot to a new waypoint row
+through `original_knot_indices` and `inserted_knot_indices`. Each new segment maps back
+through `source_segments`. All indices start at zero. `SplineResidualReport::max_error[r]`
+and `worst_segment[r]` report the largest Euclidean residual and its segment. Order zero
+checks both sides of every piece. Orders 1 through `boundary_order` check only the exterior
+clamps. Each order keeps its own physical units and the caller chooses tolerances.
+
+## Inverse chord length
+
+`ArcLengthTable<DIM>::prepare(poly, intervals_per_segment)` samples a continuous polynomial
+uniformly in each piece's local time. The table owns its samples. A failed rebuild clears it.
+`length()` sums chords. This differs from the velocity integration in `poly.length()`.
+`pointAtLength(distance)` linearly interpolates the sampled polyline and
+`timeAtLength(distance)` interpolates absolute seconds. To obtain an exact polynomial point
+at that approximate time, evaluate the source polynomial separately.
+
+Queries accept finite distances in [0, length()]. Interior plateaus return the earliest
+matching time. Positive total length maps to the final time, including a stationary tail.
+A stationary trajectory accepts only zero and returns the initial point and time.
+Preparation rejects nonfinite samples, collapsed times and positive chords too small to
+advance the cumulative length. Queries on an unprepared table return `NotPrepared`.
+
+## Scalar and vector costs
+
+`smoothHinge(excess, width)` joins zero to a unit-slope line over a positive width with
+a C² quartic. `ScalarPenalty` holds the value and its first two derivatives.
+`squaredNormPenalty(value, inverse_limit_squared, weight, smoothing_width)` applies this
+function to the normalized squared norm minus one. The Hessian is
+`isotropic_curvature * I + radial_curvature * normal * normal.transpose()`.
+Use finite inputs, a positive inverse squared limit, a nonnegative weight and a positive
+smoothing width. `projectFixedDurationGradient(g)` subtracts the mean in place, projecting
+a physical duration gradient onto the zero-sum tangent space. It does not enforce lower bounds.

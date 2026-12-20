@@ -228,6 +228,322 @@ namespace SplineTrajectory
         }
     } // namespace detail
 
+    /** @brief Cost and explicit status for callbacks and optimizer evaluations.
+     * @note The optimizer clears the decision gradient and returns infinity on failure.
+     *       Callbacks report failures directly; any partial output from a failed callback is discarded.
+     */
+    struct [[nodiscard]] EvaluationResult
+    {
+        double cost = std::numeric_limits<double>::infinity();
+        Status status{ErrorCode::NotPrepared, "No successful evaluation"};
+
+        /** @brief Check the evaluation status.
+         * @return True on success.
+         */
+        bool ok() const noexcept
+        {
+            return status.ok();
+        }
+
+        /** @brief Test the result in a condition.
+         * @return True when the operation succeeded.
+         */
+        explicit operator bool() const noexcept
+        {
+            return ok();
+        }
+    };
+
+    /** @brief Owning finite-difference diagnostics; never part of normal objective evaluation. */
+    struct GradientCheckResult
+    {
+        Status status{ErrorCode::NotPrepared, "No successful evaluation"};
+        Eigen::VectorXd analytical;
+        Eigen::VectorXd numerical;
+        double error_norm = std::numeric_limits<double>::infinity();
+        double relative_error = std::numeric_limits<double>::infinity();
+        double max_absolute_error = std::numeric_limits<double>::infinity();
+        Eigen::Index max_error_index = -1;
+
+        /** @brief Test the result in a condition.
+         * @return True when the operation succeeded.
+         */
+        explicit operator bool() const noexcept
+        {
+            return static_cast<bool>(status);
+        }
+    };
+
+    /** @brief 中心差分的坐标步长、绝对验收容差和相对误差分母下界。 */
+    struct GradientCheckOptions
+    {
+        double absolute_step = 1e-6;
+        double relative_step = 0.0;
+        double absolute_tolerance = 1e-4;
+        double relative_scale_floor = 1e-9;
+
+        /** @brief 校验差分尺度。
+         * @return 至少一种步长为正且容差和分母下界有限为正时成功。
+         */
+        bool isValid() const noexcept
+        {
+            return std::isfinite(absolute_step) && absolute_step >= 0 && std::isfinite(relative_step) &&
+                   relative_step >= 0 && (absolute_step > 0 || relative_step > 0) &&
+                   std::isfinite(absolute_tolerance) && absolute_tolerance > 0 &&
+                   std::isfinite(relative_scale_floor) && relative_scale_floor > 0;
+        }
+    };
+
+    /** @brief 用中心差分检查梯度，扰动失败后也重评基准点。诊断向量独立分配。
+     * @param x 有限基准坐标。
+     * @param[in,out] evaluate 同步独占调用 evaluate(x, gradient)，返回 EvaluationResult。
+     * @param options 差分尺度和绝对二范数验收条件。
+     * @return 独立的绝对及相对误差，求值失败、不可表示或超差时附错误状态。
+     */
+    template <class Evaluate>
+    GradientCheckResult checkGradient(const Eigen::VectorXd &x, Evaluate &&evaluate,
+                                      const GradientCheckOptions &options = {})
+    {
+        GradientCheckResult result;
+        if (!options.isValid() || !detail::allFinite(x))
+        {
+            result.status = {ErrorCode::InvalidInput, "Invalid gradient check options or coordinates"};
+            return result;
+        }
+        result.analytical.resize(x.size());
+        result.numerical.setZero(x.size());
+        const auto base = evaluate(x, result.analytical);
+        result.status = base.status;
+        if (!base)
+        {
+            return result;
+        }
+        if (result.analytical.size() != x.size() || !std::isfinite(base.cost) ||
+            !detail::allFinite(result.analytical))
+        {
+            result.status = {ErrorCode::NumericalFailure, "Invalid base cost or gradient"};
+            return result;
+        }
+        Eigen::VectorXd perturbed = x;
+        Eigen::VectorXd scratch(x.size());
+        for (Eigen::Index i = 0; i < x.size(); ++i)
+        {
+            // 两侧都必须能与基准坐标区分。
+            const double step = std::max(options.absolute_step, options.relative_step * std::abs(x(i)));
+            const double upper = x(i) + step;
+            const double lower = x(i) - step;
+            if (!(upper > x(i) && lower < x(i)) || !std::isfinite(upper - lower))
+            {
+                result.status = {ErrorCode::NumericalFailure, "Unrepresentable finite-difference step",
+                                 static_cast<int>(i)};
+                break;
+            }
+            perturbed(i) = upper;
+            const auto plus = evaluate(perturbed, scratch);
+            if (!plus)
+            {
+                result.status = plus.status;
+                break;
+            }
+            perturbed(i) = lower;
+            const auto minus = evaluate(perturbed, scratch);
+            if (!minus)
+            {
+                result.status = minus.status;
+                break;
+            }
+            result.numerical(i) = (plus.cost - minus.cost) / (upper - lower);
+            perturbed(i) = x(i);
+        }
+
+        // 任何一次扰动都可能改写缓存，返回前恢复基准点。
+        const auto restored = evaluate(x, scratch);
+        if (!restored)
+        {
+            result.status = restored.status;
+        }
+        if (!result.status)
+        {
+            return result;
+        }
+        const Eigen::VectorXd difference = result.analytical - result.numerical;
+        result.error_norm = difference.stableNorm();
+        result.relative_error =
+            result.error_norm / std::max(options.relative_scale_floor, result.analytical.stableNorm());
+        result.max_absolute_error =
+            difference.size() ? difference.cwiseAbs().maxCoeff(&result.max_error_index) : 0.0;
+        if (!std::isfinite(result.error_norm) || !std::isfinite(result.relative_error))
+        {
+            result.status = {ErrorCode::NumericalFailure, "Nonfinite gradient difference"};
+        }
+        else if (result.error_norm > options.absolute_tolerance)
+        {
+            result.status = {ErrorCode::GradientMismatch, "Analytical and numerical gradients differ"};
+        }
+        return result;
+    }
+
+    /** @brief 检查使用三参数求值协议的参数化。
+     * @param[in,out] optimizer 独占的已准备工作区。
+     * @param x 基准决策向量。
+     * @param[in,out] objective 借用至基准点恢复完成的目标。
+     * @param step 绝对扰动步长。
+     * @param tolerance 绝对二范数容差。
+     * @return 差分诊断或求值、超差错误。
+     */
+    template <class Optimizer, class Objective>
+    GradientCheckResult checkGradients(Optimizer &optimizer, const Eigen::VectorXd &x, Objective &objective,
+                                       double step = 1e-6, double tolerance = 1e-4)
+    {
+        return checkGradient(x, [&](const Eigen::VectorXd &point, Eigen::VectorXd &gradient)
+        { return optimizer.evaluate(point, gradient, objective); }, {step, 0.0, tolerance});
+    }
+
+    /** @brief 无状态的 C² 正时间映射。调用方保证输入在可表示域内。 */
+    struct SmoothPositiveTime
+    {
+        /** @brief 将无量纲坐标映射到正半轴。
+         * @param tau 有限坐标。
+         * @return 正时长（秒）。
+         */
+        static double forward(double tau) noexcept
+        {
+            if (tau > 0.0)
+            {
+                return (0.5 * tau + 1.0) * tau + 1.0;
+            }
+            const double denominator = (0.5 * tau - 1.0) * tau + 1.0;
+            return std::isfinite(denominator) ? 1.0 / denominator : (2.0 / tau) / tau;
+        }
+
+        /** @brief 反解物理时间坐标。
+         * @param seconds 有限正时长（秒）。
+         * @return 无量纲坐标。
+         */
+        static double inverse(double seconds) noexcept
+        {
+            if (seconds > 1.0)
+            {
+                if (seconds > std::numeric_limits<double>::max() / 2)
+                {
+                    return std::sqrt(seconds - 0.5) * std::sqrt(2.0) - 1.0;
+                }
+                return std::sqrt(2.0 * seconds - 1.0) - 1.0;
+            }
+            if (seconds < std::numeric_limits<double>::min())
+            {
+                return 1.0 - std::sqrt(2.0) / std::sqrt(seconds);
+            }
+            return 1.0 - std::sqrt(2.0 / seconds - 1.0);
+        }
+
+        /** @brief 求时间对坐标的导数，避免负半轴分母平方溢出。
+         * @param tau 有限坐标。
+         * @return 秒对坐标的导数。
+         */
+        static double derivative(double tau) noexcept
+        {
+            if (tau > 0.0)
+            {
+                return tau + 1.0;
+            }
+            const double phi = forward(tau);
+            return (1.0 - tau) * phi * phi;
+        }
+
+        /** @brief 将时长偏导反传至决策坐标。
+         * @param tau 前向坐标。
+         * @param duration_s 映射所得秒数，解析导数只依赖坐标。
+         * @param partial 对秒数的偏导。
+         * @return 坐标偏导。
+         */
+        static double backward(double tau, double duration_s, double partial) noexcept
+        {
+            (void)duration_s;
+            return partial * derivative(tau);
+        }
+    };
+
+    /** @brief 带开下界的时间映射，拒绝舍入到下界的值。 */
+    struct PositiveDurationMap
+    {
+        double floor_s = 0.0;
+
+        /** @brief 校验时长下界。
+         * @return 下界有限非负时为真。
+         */
+        bool isValid() const noexcept
+        {
+            return std::isfinite(floor_s) && floor_s >= 0;
+        }
+
+        /** @brief 解码并检查加法舍入。
+         * @param tau 无量纲坐标。
+         * @return 严格超过下限的秒数，或输入、表示范围错误。
+         */
+        StatusOr<double> forward(double tau) const noexcept
+        {
+            if (!isValid() || !std::isfinite(tau))
+            {
+                return Status{ErrorCode::InvalidInput, "Invalid duration map or coordinate"};
+            }
+            const double seconds = floor_s + SmoothPositiveTime::forward(tau);
+            if (!std::isfinite(seconds) || !(seconds > floor_s))
+            {
+                return Status{ErrorCode::NumericalFailure, "Unrepresentable duration"};
+            }
+            return seconds;
+        }
+
+        /** @brief 将时长编码为决策坐标，不投影到可行域。
+         * @param duration_s 有限物理时长（秒）。
+         * @return 可解码坐标，或越界、不可表示错误。
+         */
+        StatusOr<double> inverse(double duration_s) const noexcept
+        {
+            if (!isValid() || !std::isfinite(duration_s) || !(duration_s > floor_s))
+            {
+                return Status{ErrorCode::InvalidInput, "Duration must exceed floor"};
+            }
+            const double tau = SmoothPositiveTime::inverse(duration_s - floor_s);
+            if (const auto decoded = forward(tau); !decoded)
+            {
+                return decoded.status();
+            }
+            return tau;
+        }
+
+        /** @brief 固定偏移不改变导数。
+         * @param tau 前向坐标。
+         * @param duration_s 物理时长（秒）。
+         * @param partial 时长偏导。
+         * @return 决策坐标偏导。
+         */
+        double backward(double tau, double duration_s, double partial) const noexcept
+        {
+            return SmoothPositiveTime::backward(tau, duration_s, partial);
+        }
+    };
+
+    namespace detail
+    {
+        /** @brief 安全累计数组负载，拒绝乘加越界。
+         * @param[in,out] bytes 已累计的字节数。
+         * @param count 元素数。
+         * @param width 单个元素字节数。
+         * @return 成功时累加，溢出时保持原值。
+         */
+        inline bool addStorage(std::size_t &bytes, std::size_t count, std::size_t width) noexcept
+        {
+            if (count && width > (std::numeric_limits<std::size_t>::max() - bytes) / count)
+            {
+                return false;
+            }
+            bytes += count * width;
+            return true;
+        }
+    }
+
     // Piecewise polynomials and shared input/output types.
 
     template <typename T>
@@ -5088,6 +5404,85 @@ namespace SplineTrajectory
         static constexpr int kDegree = DEGREE;
         static constexpr int kCoefficientCount = DEGREE + 1;
         static constexpr int kMinDerivativeOrder = (DEGREE + 1) / 2;
+
+        static constexpr int kBoundaryDerivativeOrder = kMinDerivativeOrder - 1;
+        using Boundary = BoundaryConditions<DIM>;
+
+        /** @brief 清除不参与当前次数插值的导数。
+         * @param boundary 物理端点导数。
+         * @return 独立的规范化边界。
+         */
+        static Boundary canonicalBoundary(Boundary boundary) noexcept
+        {
+            if constexpr (kBoundaryDerivativeOrder < 3)
+            {
+                boundary.start.j.setZero();
+                boundary.end.j.setZero();
+            }
+            if constexpr (kBoundaryDerivativeOrder < 2)
+            {
+                boundary.start.a.setZero();
+                boundary.end.a.setZero();
+            }
+            return boundary;
+        }
+
+        /** @brief 只校验当前次数实际约束的端点导数。
+         * @param boundary 物理端点导数。
+         * @return 有效分量有限时成功，否则报告输入错误。
+         */
+        static Status validateBoundary(const Boundary &boundary) noexcept
+        {
+            const auto finite = [](const EndpointDerivatives<DIM> &end)
+            {
+                return detail::allFinite(end.v) &&
+                       (kBoundaryDerivativeOrder < 2 || detail::allFinite(end.a)) &&
+                       (kBoundaryDerivativeOrder < 3 || detail::allFinite(end.j));
+            };
+            if (!finite(boundary.start) || !finite(boundary.end))
+            {
+                return {ErrorCode::InvalidInput, "Nonfinite clamped derivative"};
+            }
+            return {};
+        }
+
+        /** @brief 精确检查有效端点导数是否全零。
+         * @param boundary 物理端点导数。
+         * @return 两端均静止时为真。
+         */
+        static bool hasStationaryBoundary(const Boundary &boundary) noexcept
+        {
+            const Boundary active = canonicalBoundary(boundary);
+            const auto stationary = [](const EndpointDerivatives<DIM> &end)
+            {
+                return (end.v.array() == 0).all() && (end.a.array() == 0).all() && (end.j.array() == 0).all();
+            };
+            return stationary(active.start) && stationary(active.end);
+        }
+
+        /** @brief 预检当前次数使用的时长逆幂，不保证其他运算的数值范围。
+         * @param duration_s 正段时长（秒）。
+         * @return 所需逆幂均有限非零时成功，非法时长或幂溢出时失败。
+         */
+        static Status validateDuration(double duration_s) noexcept
+        {
+            if (!(duration_s > 0) || !std::isfinite(duration_s))
+            {
+                return {ErrorCode::InvalidInput, "Expected finite positive duration"};
+            }
+            const double inverse = 1.0 / duration_s;
+            double power = inverse;
+            for (int order = 2; order <= kDegree; ++order)
+            {
+                power *= inverse;
+            }
+            if (!std::isfinite(power) || power == 0)
+            {
+                return {ErrorCode::NumericalFailure, "Unrepresentable reciprocal time powers"};
+            }
+            return {};
+        }
+
         using Polynomial = PPolyND<DIM, kCoefficientCount>;
 
         using Gradients = SplineGradients<DIM>;
@@ -5153,11 +5548,17 @@ namespace SplineTrajectory
                 return {ErrorCode::DimensionMismatch, "Expected one waypoint per knot"};
             }
 
+            if (const auto status = validateBoundary(boundary); !status)
+            {
+                invalidate();
+                return status;
+            }
+
             // Own the trial data so later adjoints do not depend on the input lifetime.
             data_.time_segments_ = time_segments;
             data_.spatial_points_ = spatial_points;
             data_.start_time_ = start_time;
-            data_.boundary_ = boundary;
+            data_.boundary_ = canonicalBoundary(boundary);
             return updateSplineInternal();
         }
 
@@ -5282,6 +5683,16 @@ namespace SplineTrajectory
          * @return No callable rvalue overload.
          */
         const Polynomial &polynomial() const && = delete;
+
+        /** @brief 复制插值输入，不复制求解缓存。
+         * @pre 样条已成功构造，读取期间不发生写入。
+         * @return 独立持有秒制时间轴、航点及有效边界的输入。
+         */
+        SplineInput<DIM> copyInput() const
+        {
+            assert(isValid());
+            return {durations(), waypoints(), boundary(), startTime()};
+        }
 
         /** @brief Make an independent owning snapshot.
          * @return Polynomial with its own storage and lifetime.
@@ -5633,6 +6044,475 @@ namespace SplineTrajectory
             }
             data_.trajectory_.publishCoefficients();
             return Status::success();
+        }
+    };
+
+    /** @brief 标量罚函数及其一、二阶导数。 */
+    struct ScalarPenalty
+    {
+        double value = 0;
+        double first = 0;
+        double second = 0;
+    };
+
+    /** @brief 用四次多项式将零段与单位斜率线性段 C² 拼接。
+     * @param excess 有限超量。
+     * @param width 与超量同单位的有限正过渡宽度。
+     * @return 罚值和对超量的两阶导数。
+     */
+    inline ScalarPenalty smoothHinge(double excess, double width) noexcept
+    {
+        assert(std::isfinite(excess) && std::isfinite(width) && width > 0);
+        if (excess <= 0)
+        {
+            return {};
+        }
+        if (excess >= width)
+        {
+            return {excess - width / 2, 1, 0};
+        }
+        const double ratio = excess / width;
+        return {excess * ratio * ratio * (1 - 0.5 * ratio), ratio * ratio * (3 - 2 * ratio),
+                6 * ratio * (1 - ratio) / width};
+    }
+
+    /** @brief 模方代价的 Hessian 分解为单位阵与法向外积之和。 */
+    template <int DIM>
+    struct NormPenaltyResult
+    {
+        using Vector = Eigen::Matrix<double, DIM, 1>;
+        double cost = 0;
+        Vector gradient = Vector::Zero();
+        double isotropic_curvature = 0;
+        double radial_curvature = 0;
+        Vector normal = Vector::Zero();
+    };
+
+    /** @brief 对归一化模方超过一的部分计算平滑罚项及解析曲率。
+     * @param value 有限物理向量，要求中间运算可表示。
+     * @param inverse_limit_squared 正阈值平方的倒数。
+     * @param weight 非负权重。
+     * @param smoothing_width 无量纲正过渡宽度。
+     * @return 代价、向量梯度及两项半正定曲率。
+     */
+    template <int DIM>
+    NormPenaltyResult<DIM> squaredNormPenalty(const Eigen::Matrix<double, DIM, 1> &value,
+                                              double inverse_limit_squared, double weight,
+                                              double smoothing_width) noexcept
+    {
+        assert(inverse_limit_squared > 0 && weight >= 0 && std::isfinite(weight));
+        const auto penalty = smoothHinge(value.squaredNorm() * inverse_limit_squared - 1, smoothing_width);
+        NormPenaltyResult<DIM> result;
+        result.cost = weight * penalty.value;
+        result.normal = (2 * inverse_limit_squared) * value;
+        result.gradient = (weight * penalty.first) * result.normal;
+        result.isotropic_curvature = 2 * weight * penalty.first * inverse_limit_squared;
+        result.radial_curvature = weight * penalty.second;
+        return result;
+    }
+
+    /** @brief 将物理时长梯度正交投影到总时长不变的切空间。
+     * @param[in,out] gradient 非空段时长梯度，成功时各项之和在舍入误差内为零。
+     * @return 空输入或不可表示时拒绝写回。无分配，不处理时长不等式。
+     */
+    inline Status projectFixedDurationGradient(Eigen::Ref<Eigen::VectorXd> gradient) noexcept
+    {
+        if (!gradient.size() || !detail::allFinite(gradient))
+        {
+            return {ErrorCode::InvalidInput, "Expected a nonempty finite gradient"};
+        }
+        const double mean = static_cast<double>(gradient.cast<long double>().mean());
+        if (!(gradient.array() - mean).isFinite().all())
+        {
+            return {ErrorCode::NumericalFailure, "Unrepresentable projection"};
+        }
+        gradient.array() -= mean;
+        return {};
+    }
+
+    /** @brief 计算保形变时后的物理导数倍率。
+     * @param derivative 非负导数阶。
+     * @param duration_factor 有限正时间倍率。
+     * @return 原导数应乘的无量纲系数。
+     */
+    inline double derivativeScale(DerivativeOrder derivative, double duration_factor) noexcept
+    {
+        assert(derivative.value() >= 0 && duration_factor > 0 && std::isfinite(duration_factor));
+        return std::pow(duration_factor, -derivative.value());
+    }
+
+    /** @brief 按积分测度和导数阶换算最小控制量能量。
+     * @param energy 原始未加权能量。
+     * @param duration_factor 有限正时间倍率。
+     * @return 保形缩放后的能量。
+     */
+    template <class Spline>
+    double scaledEnergy(double energy, double duration_factor) noexcept
+    {
+        return energy * derivativeScale(Spline::kDegree, duration_factor);
+    }
+
+    /** @brief 保持起点时刻和轨迹形状，同时缩放物理端点导数。
+     * @param source 有效样条。
+     * @param factor 有限正时长倍率。
+     * @param[out] output 独立结果，可与源别名。
+     * @return 参数、数值范围或重建状态。
+     */
+    template <int DIM, int Degree>
+    Status rescaleTime(const SplineND<DIM, Degree> &source, double factor, SplineND<DIM, Degree> &output)
+    {
+        using Curve = SplineND<DIM, Degree>;
+        if (!source.isValid() || !(factor > 0) || !std::isfinite(factor))
+        {
+            return {ErrorCode::InvalidInput, "Expected a valid spline and positive factor"};
+        }
+        auto input = source.copyInput();
+        for (auto &seconds : input.durations)
+        {
+            seconds *= factor;
+            if (auto status = Curve::validateDuration(seconds); !status)
+            {
+                return status;
+            }
+        }
+
+        // 物理端点随时间的变化率也必须变换，才能保持几何形状。
+        for (auto *endpoint : {&input.boundary.start, &input.boundary.end})
+        {
+            endpoint->v *= derivativeScale(Deriv::Vel, factor);
+            endpoint->a *= derivativeScale(Deriv::Acc, factor);
+            endpoint->j *= derivativeScale(Deriv::Jerk, factor);
+        }
+        return output.update(input);
+    }
+
+    /** @brief 按位置、速度、加速度、跃度分别记录最大欧氏残差与所在原段。 */
+    struct SplineResidualReport
+    {
+        static constexpr int kOrders = static_cast<int>(Deriv::Jerk) + 1;
+        std::array<double, kOrders> max_error{};
+        std::array<int, kOrders> worst_segment{};
+        int boundary_order = 0;
+    };
+
+    /** @brief 检查每段两端的位置和全局端点的有效导数，不合并不同量纲。
+     * @param spline 有效样条，读取期间保持不变。
+     * @return 各阶原物理单位的误差或无效样条、非有限残差错误。
+     */
+    template <int DIM, int Degree>
+    StatusOr<SplineResidualReport> interpolationResiduals(const SplineND<DIM, Degree> &spline)
+    {
+        if (!spline.isValid())
+        {
+            return Status{ErrorCode::InvalidState, "No valid spline"};
+        }
+        SplineResidualReport report;
+        report.boundary_order = spline.kBoundaryDerivativeOrder;
+        for (int segment = 0; segment < spline.numSegments(); ++segment)
+        {
+            // 分别取左右极限，避免按绝对时刻查找时漏掉左段末端。
+            const auto piece = spline.polynomial()[segment];
+            for (int side : {0, 1})
+            {
+                const int knot = segment + side;
+                const double local = side ? piece.duration() : 0;
+                const auto &end = side ? spline.boundary().end : spline.boundary().start;
+                const typename SplineND<DIM, Degree>::Vector point = spline.waypoints().row(knot).transpose();
+                const std::array<const typename SplineND<DIM, Degree>::Vector *,
+                                 SplineResidualReport::kOrders>
+                    target{&point, &end.v, &end.a, &end.j};
+                const int last = (knot == 0 || knot == spline.numSegments()) ? report.boundary_order : 0;
+                for (int order = 0; order <= last; ++order)
+                {
+                    const double error = (piece.evaluateLocal(local, order) - *target[order]).stableNorm();
+                    if (!std::isfinite(error))
+                    {
+                        return Status{ErrorCode::NumericalFailure, "Nonfinite interpolation residual",
+                                      segment};
+                    }
+                    if (error > report.max_error[order])
+                    {
+                        report.max_error[order] = error;
+                        report.worst_segment[order] = segment;
+                    }
+                }
+            }
+        }
+        return report;
+    }
+
+    /** @brief 原段内的开区间插点。 */
+    struct KnotInsertion
+    {
+        int segment_index = 0;
+        double fraction = 0.5;
+    };
+
+    /** @brief 加密输入及原结点、新结点到新行号和新段到原段的映射。 */
+    template <int DIM>
+    struct RefinedSplineInput
+    {
+        SplineInput<DIM> input;
+        std::vector<int> original_knot_indices;
+        std::vector<int> inserted_knot_indices;
+        std::vector<int> source_segments;
+
+        /** @brief 复核拓扑映射的覆盖关系和段时长。
+         * @return 各段归属连续、两类结点互补且时长有效时为真。
+         */
+        bool isValid() const noexcept
+        {
+            const auto count = source_segments.size();
+            if (count == 0 || count != input.durations.size() ||
+                count + 1 != static_cast<std::size_t>(input.waypoints.rows()) ||
+                original_knot_indices.size() + inserted_knot_indices.size() != count + 1 ||
+                original_knot_indices.size() < 2 || original_knot_indices.front() != 0 ||
+                original_knot_indices.back() != static_cast<int>(count))
+            {
+                return false;
+            }
+            std::size_t original = 0;
+            std::size_t inserted = 0;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                if (!(input.durations[i] > 0) || !std::isfinite(input.durations[i]) ||
+                    source_segments[i] != static_cast<int>(original))
+                {
+                    return false;
+                }
+                const int next = static_cast<int>(i + 1);
+                if (original + 1 < original_knot_indices.size() &&
+                    original_knot_indices[original + 1] == next)
+                {
+                    ++original;
+                }
+                else if (inserted >= inserted_knot_indices.size() ||
+                         inserted_knot_indices[inserted++] != next)
+                {
+                    return false;
+                }
+            }
+            return original + 1 == original_knot_indices.size() && inserted == inserted_knot_indices.size();
+        }
+    };
+
+    /** @brief 在原曲线上添加插值约束，保留原时轴和有效边界。
+     * @param spline 有效样条。
+     * @param insertions 按原段号及段内比例严格递增，比例属于 (0,1)。
+     * @param min_segment_duration_s 每个结果段允许的最小时长（秒），零仍要求正时长。
+     * @return 独立输入和拓扑映射，或顺序、尺寸、时间可表示性错误。
+     */
+    template <int DIM, int Degree>
+    StatusOr<RefinedSplineInput<DIM>> insertKnots(const SplineND<DIM, Degree> &spline,
+                                                  const std::vector<KnotInsertion> &insertions,
+                                                  double min_segment_duration_s = 0)
+    {
+        const int count = spline.numSegments();
+        if (!spline.isValid() || min_segment_duration_s < 0 || !std::isfinite(min_segment_duration_s))
+        {
+            return Status{ErrorCode::InvalidInput, "Invalid spline or minimum duration"};
+        }
+        if (insertions.size() >
+            static_cast<std::size_t>(std::numeric_limits<int>::max() / (Degree + 1) - count))
+        {
+            return Status{ErrorCode::ResourceLimit, "Too many refined segments"};
+        }
+        KnotInsertion previous{0, 0};
+        for (const auto &knot : insertions)
+        {
+            if (knot.segment_index < previous.segment_index || knot.segment_index >= count ||
+                !(knot.fraction > 0 && knot.fraction < 1) ||
+                (knot.segment_index == previous.segment_index && knot.fraction <= previous.fraction))
+            {
+                return Status{ErrorCode::InvalidInput, "Expected strictly ordered interior knots",
+                              knot.segment_index};
+            }
+            previous = knot;
+        }
+
+        // 一次分配结果，所有段号和结点行号都以零为起点。
+        RefinedSplineInput<DIM> result;
+        auto &input = result.input;
+        const int total = count + static_cast<int>(insertions.size());
+        input.boundary = spline.boundary();
+        input.start_time = spline.startTime();
+        input.waypoints.resize(total + 1, DIM);
+        input.durations.reserve(total);
+        result.source_segments.reserve(total);
+        result.original_knot_indices.reserve(count + 1);
+        result.inserted_knot_indices.reserve(insertions.size());
+        input.waypoints.row(0) = spline.waypoints().row(0);
+        result.original_knot_indices.push_back(0);
+
+        double time = input.start_time;
+        std::size_t cursor = 0;
+        int row = 0;
+        for (int segment = 0; segment < count; ++segment)
+        {
+            const double duration = spline.durations()[segment];
+            double consumed = 0;
+            for (;;)
+            {
+                // 末段直接减去已消耗的秒数，避免分数差连乘的累计误差。
+                const bool split = cursor < insertions.size() && insertions[cursor].segment_index == segment;
+                const double offset = split ? duration * insertions[cursor].fraction : duration;
+                const double delta = offset - consumed;
+                const double next = time + delta;
+                if (!(delta > 0) || delta < min_segment_duration_s || !(next > time) || !std::isfinite(next))
+                {
+                    return Status{ErrorCode::InvalidInput, "Invalid refined duration", segment};
+                }
+                input.durations.push_back(delta);
+                result.source_segments.push_back(segment);
+                time = next;
+                ++row;
+                if (!split)
+                {
+                    input.waypoints.row(row) = spline.waypoints().row(segment + 1);
+                    result.original_knot_indices.push_back(row);
+                    break;
+                }
+                input.waypoints.row(row) = spline.polynomial()[segment].evaluateLocal(offset).transpose();
+                result.inserted_knot_indices.push_back(row);
+                consumed = offset;
+                ++cursor;
+            }
+        }
+        if (!detail::allFinite(input.waypoints))
+        {
+            return Status{ErrorCode::NumericalFailure, "Nonfinite refined point"};
+        }
+        return result;
+    }
+
+    /** @brief 按每段等时间采样的弦长表。构造后查询可并发，不借用源多项式。 */
+    template <int DIM>
+    class ArcLengthTable
+    {
+    public:
+        using Vector = Eigen::Matrix<double, DIM, 1>;
+
+        /** @brief 构造折线及其秒制绝对时刻，失败撤销旧表。
+         * @param polynomial 有效连续多项式。
+         * @param intervals_per_segment 每段正采样区间数。
+         * @return 成功或尺寸、时间、累计弧长不可表示错误。
+         */
+        template <int MaxCoefficients>
+        Status prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, int intervals_per_segment)
+        {
+            samples_.clear();
+            if (!polynomial.isValid() || intervals_per_segment <= 0)
+            {
+                return {ErrorCode::InvalidInput, "Invalid polynomial or sampling count"};
+            }
+            if (polynomial.numSegments() > (std::numeric_limits<int>::max() - 1) / intervals_per_segment)
+            {
+                return {ErrorCode::ResourceLimit, "Too many arc samples"};
+            }
+            samples_.reserve(polynomial.numSegments() * intervals_per_segment + 1);
+            for (int segment = 0; segment < polynomial.numSegments(); ++segment)
+            {
+                const auto piece = polynomial[segment];
+                for (int step = segment ? 1 : 0; step <= intervals_per_segment; ++step)
+                {
+                    const double local =
+                        piece.duration() * (static_cast<double>(step) / intervals_per_segment);
+                    const double time =
+                        step == intervals_per_segment ? piece.endTime() : piece.startTime() + local;
+                    const Vector point = piece.evaluateLocal(local);
+                    const double chord = samples_.empty() ? 0 : (point - samples_.back().point).stableNorm();
+                    const double cumulative = length() + chord;
+                    if (!std::isfinite(time) || !detail::allFinite(point) || !std::isfinite(cumulative) ||
+                        (!samples_.empty() && !(time > samples_.back().time_s)) ||
+                        (chord > 0 && !(cumulative > length())))
+                    {
+                        samples_.clear();
+                        return {ErrorCode::NumericalFailure, "Unrepresentable arc sample", segment};
+                    }
+                    samples_.push_back({point, time, cumulative});
+                }
+            }
+            return {};
+        }
+
+        /** @brief 读取累计弦长。
+         * @return 空表或静止曲线返回零。
+         */
+        double length() const noexcept
+        {
+            return samples_.empty() ? 0 : samples_.back().length;
+        }
+
+        /** @brief 插值折线上的位置。
+         * @param arc_length 闭区间 [0,length()] 内的距离。
+         * @return 折线点，或未准备、越界错误。
+         */
+        StatusOr<Vector> pointAtLength(double arc_length) const
+        {
+            const auto sample = interpolate(arc_length);
+            if (!sample)
+            {
+                return sample.status();
+            }
+            return sample.value().point;
+        }
+
+        /** @brief 插值绝对时间，内部平台取最早时刻，非零总长终点取末时刻。
+         * @param arc_length 闭区间内的距离。
+         * @return 秒制时刻，零长轨迹取起点。未准备或越界时失败。
+         */
+        StatusOr<double> timeAtLength(double arc_length) const
+        {
+            const auto sample = interpolate(arc_length);
+            if (!sample)
+            {
+                return sample.status();
+            }
+            return sample.value().time_s;
+        }
+
+    private:
+        struct Sample
+        {
+            Vector point;
+            double time_s;
+            double length;
+        };
+        SplineVector<Sample> samples_;
+
+        /** @brief 二分查找正长度弦，避免在平台上除零。
+         * @param distance 有限累计距离。
+         * @return 插值样本或查询错误。
+         */
+        StatusOr<Sample> interpolate(double distance) const
+        {
+            if (samples_.empty())
+            {
+                return Status{ErrorCode::NotPrepared, "Empty arc table"};
+            }
+            if (!(distance >= 0 && distance <= length()))
+            {
+                return Status{ErrorCode::OutOfRange, "Arc length outside table"};
+            }
+            if (distance == 0)
+            {
+                return samples_.front();
+            }
+            if (distance == length())
+            {
+                return samples_.back();
+            }
+            const auto upper =
+                std::lower_bound(samples_.begin(), samples_.end(), distance,
+                                 [](const Sample &sample, double value) { return sample.length < value; });
+            if (upper->length == distance)
+            {
+                return *upper;
+            }
+            const auto &lower = *(upper - 1);
+            const double fraction = (distance - lower.length) / (upper->length - lower.length);
+            return Sample{lower.point + fraction * (upper->point - lower.point),
+                          lower.time_s + fraction * (upper->time_s - lower.time_s), distance};
         }
     };
 

@@ -45,32 +45,6 @@
 
 namespace SplineTrajectory
 {
-    /** @brief Cost and explicit status for callbacks and optimizer evaluations.
-     * @note The optimizer clears the decision gradient and returns infinity on failure.
-     *       Callbacks report failures directly; any partial output from a failed callback is discarded.
-     */
-    struct [[nodiscard]] EvaluationResult
-    {
-        double cost = std::numeric_limits<double>::infinity();
-        Status status{ErrorCode::NotPrepared, "No successful evaluation"};
-
-        /** @brief Check the evaluation status.
-         * @return True on success.
-         */
-        bool ok() const noexcept
-        {
-            return status.ok();
-        }
-
-        /** @brief Test the result in a condition.
-         * @return True when the operation succeeded.
-         */
-        explicit operator bool() const noexcept
-        {
-            return ok();
-        }
-    };
-
     /** @brief Integration location on the source time axis, measured in seconds. */
     struct IntegralPointInfo
     {
@@ -193,50 +167,6 @@ namespace SplineTrajectory
         }
     };
 
-    /** @brief Smooth positive duration map with an analytic inverse and pullback. */
-    struct QuadInvTimeMap
-    {
-        /** @brief Map a decision coordinate to physical duration using the quadratic inverse map.
-         * @param tau Finite dimensionless decision coordinate.
-         * @return Computed duration in seconds; Optimizer checks its range once during decoding.
-         * @note Stateless and reentrant; standalone callers own numerical-range validation.
-         */
-        double forward(double tau) const noexcept
-        {
-            const double time =
-                tau > 0.0 ? (0.5 * tau + 1.0) * tau + 1.0 : 1.0 / ((0.5 * tau - 1.0) * tau + 1.0);
-            return time;
-        }
-
-        /** @brief Invert the duration map for initial decision coordinates.
-         * @param duration Positive physical duration in seconds.
-         * @return Computed coordinate; Optimizer validates the assembled initial vector once.
-         * @note Stateless and reentrant; standalone callers own numerical-range validation.
-         */
-        double inverse(double duration) const noexcept
-        {
-            const double tau =
-                duration > 1.0 ? std::sqrt(2.0 * duration - 1.0) - 1.0 : 1.0 - std::sqrt(2.0 / duration - 1.0);
-            return tau;
-        }
-
-        /** @brief Apply the duration-map chain rule without rescanning intermediate results.
-         * @param tau Dimensionless decision coordinate used for the forward map.
-         * @param time Physical duration in seconds; unused by this analytic derivative.
-         * @param gradient Partial with respect to physical duration.
-         * @return Decision partial; Optimizer checks the final accumulated gradient once.
-         * @note Stateless and reentrant; standalone callers guarantee representable arithmetic.
-         */
-        double backward(double tau, double time, double gradient) const noexcept
-        {
-            (void)time;
-            const double denominator = (0.5 * tau - 1.0) * tau + 1.0;
-            const double result =
-                tau > 0.0 ? gradient * (tau + 1.0) : gradient * (1.0 - tau) / (denominator * denominator);
-            return result;
-        }
-    };
-
     /** @brief Cartesian coordinates with an allocation-free pullback; callers supply finite, DIM-sized inputs/outputs. */
     template <int DIM>
     struct IdentitySpatialMap
@@ -306,7 +236,7 @@ namespace SplineTrajectory
     template <class Spline>
     struct DefaultParameterization
     {
-        QuadInvTimeMap time;
+        SmoothPositiveTime time;
         IdentitySpatialMap<Spline::kDimension> space;
         NoAuxiliaryMap auxiliary;
     };
@@ -895,6 +825,7 @@ namespace SplineTrajectory
             Eigen::VectorXd grad_times;
             Eigen::VectorXd trajectory_time_grad_buffer;
             Eigen::VectorXd auxiliary_grad_buffer;
+            mutable std::vector<double> encoded_durations;
             double grad_start_time = 0.0;
             Gradients grads;
             SampleGradMatrix sample_position_grad_buffer;
@@ -1009,24 +940,6 @@ namespace SplineTrajectory
             return {std::numeric_limits<double>::infinity(), status};
         }
 
-        /** @brief Check the endpoint derivatives used by the selected spline degree.
-         * @param boundary Physical endpoint derivatives in seconds.
-         * @return True when every required component is finite.
-         */
-        static bool finiteBoundary(const BoundaryConditions<DIM> &boundary)
-        {
-            bool valid = detail::allFinite(boundary.start.v) && detail::allFinite(boundary.end.v);
-            if constexpr (Spline::kDegree >= 5)
-            {
-                valid = valid && detail::allFinite(boundary.start.a) && detail::allFinite(boundary.end.a);
-            }
-            if constexpr (Spline::kDegree >= 7)
-            {
-                valid = valid && detail::allFinite(boundary.start.j) && detail::allFinite(boundary.end.j);
-            }
-            return valid;
-        }
-
         /** @brief Visit active derivatives in the same order for encoding, decoding and pullback.
          * @param[in,out] boundary Endpoint states or partials. A const input is only read.
          * @param[in,out] function Synchronous callable, borrowed only for this visit.
@@ -1040,14 +953,14 @@ namespace SplineTrajectory
                 {
                     function(endpoint.v);
                 }
-                if constexpr (Spline::kDegree >= 5)
+                if constexpr (Spline::kBoundaryDerivativeOrder >= 2)
                 {
                     if (mask.a)
                     {
                         function(endpoint.a);
                     }
                 }
-                if constexpr (Spline::kDegree >= 7)
+                if constexpr (Spline::kBoundaryDerivativeOrder >= 3)
                 {
                     if (mask.j)
                     {
@@ -1077,6 +990,88 @@ namespace SplineTrajectory
             return {gradient.waypoints, gradient.durations, gradient.boundary, buffers_.grad_start_time};
         }
 
+        /** @brief 用准备问题持有的映射反解单段物理时长。
+         * @param seconds 有限正时长（秒）。
+         * @param index 原段号。
+         * @return 有限决策坐标或映射、数值错误。
+         */
+        StatusOr<double> encodeDuration(double seconds, int index) const
+        {
+            if (!std::isfinite(seconds) || !(seconds > 0))
+            {
+                return Status{ErrorCode::InvalidInput, "Invalid duration", index};
+            }
+            const auto encoded = timeMap().inverse(seconds);
+            if (const auto status = detail::mappingStatus(encoded); !status)
+            {
+                return status;
+            }
+            const double coordinate = detail::mappingValue(encoded);
+            if (!std::isfinite(coordinate))
+            {
+                return Status{ErrorCode::NumericalFailure, "Nonfinite duration coordinate", index};
+            }
+            return coordinate;
+        }
+
+        /** @brief 用实际持有的时间映射编码全部自由段，提交前逐项验证。
+         * @param durations_s 原始段时长（秒）。
+         * @param factor 相对于输入的正倍率。
+         * @param[in,out] variables 匹配布局的决策向量，失败保持原值。
+         * @return 成功，或布局、数值范围、映射错误。
+         */
+        Status writeDurations(const std::vector<double> &durations_s, double factor,
+                              Eigen::VectorXd &variables) const
+        {
+            if (!isPrepared())
+            {
+                return prepared_.status;
+            }
+            if (has_auxiliary || prepared_.layout.durations.size() != prepared_.problem.durations.size())
+            {
+                return {ErrorCode::InvalidState, "Requires independent free durations"};
+            }
+            if (variables.size() != decisionDimension() ||
+                durations_s.size() != prepared_.layout.durations.size())
+            {
+                return {ErrorCode::DimensionMismatch, "Incompatible durations or decision size"};
+            }
+            if (!(factor > 0) || !std::isfinite(factor))
+            {
+                return {ErrorCode::InvalidInput, "Invalid duration multiplier"};
+            }
+
+            // 复用已准备的临时区，避免自定义映射在二次调用时产生不同结果。
+            for (const auto &variable : prepared_.layout.durations)
+            {
+                const int index = variable.segment_index;
+                const double seconds = durations_s[index] * factor;
+                const auto encoded = encodeDuration(seconds, index);
+                if (!encoded)
+                {
+                    return encoded.status();
+                }
+                const double coordinate = encoded.value();
+                const auto decoded = timeMap().forward(coordinate);
+                if (const auto status = detail::mappingStatus(decoded); !status)
+                {
+                    return status;
+                }
+                const double actual = detail::mappingValue(decoded);
+                if (!(actual > 0) || !std::isfinite(actual))
+                {
+                    return {ErrorCode::NumericalFailure, "Unrepresentable mapped duration", index};
+                }
+                buffers_.encoded_durations[index] = coordinate;
+            }
+
+            for (const auto &variable : prepared_.layout.durations)
+            {
+                variables[variable.offset] = buffers_.encoded_durations[variable.segment_index];
+            }
+            return {};
+        }
+
         /** @brief Encode the prepared reference state independently of later trials.
          * @return Owned coordinates or a map, dimension or numerical error.
          */
@@ -1086,12 +1081,13 @@ namespace SplineTrajectory
             Eigen::VectorXd x(prepared_.layout.dimension);
             for (const auto &variable : prepared_.layout.durations)
             {
-                auto value = timeMap().inverse(reference.durations[variable.segment_index]);
-                if (const auto status = detail::mappingStatus(value); !status)
+                const auto value =
+                    encodeDuration(reference.durations[variable.segment_index], variable.segment_index);
+                if (!value)
                 {
-                    return status;
+                    return value.status();
                 }
-                x(variable.offset) = detail::mappingValue(value);
+                x(variable.offset) = value.value();
             }
 
             for (const auto &variable : prepared_.layout.waypoints)
@@ -1165,7 +1161,7 @@ namespace SplineTrajectory
                 return error(ErrorCode::DimensionMismatch,
                              "Waypoint shape must be (segments + 1) by dimension");
             }
-            if (!detail::allFinite(problem.waypoints) || !finiteBoundary(problem.boundary) ||
+            if (!detail::allFinite(problem.waypoints) || !Spline::validateBoundary(problem.boundary) ||
                 !std::isfinite(problem.start_time))
             {
                 return error(ErrorCode::InvalidInput, "Nonfinite reference state");
@@ -1211,14 +1207,14 @@ namespace SplineTrajectory
             {
                 return error(ErrorCode::DimensionMismatch, "Optimization mask does not match topology");
             }
-            if constexpr (Spline::kDegree < 5)
+            if constexpr (Spline::kBoundaryDerivativeOrder < 2)
             {
                 if (mask.start.a || mask.end.a)
                 {
                     return error(ErrorCode::InvalidInput, "This spline has no acceleration boundary variables");
                 }
             }
-            if constexpr (Spline::kDegree < 7)
+            if constexpr (Spline::kBoundaryDerivativeOrder < 3)
             {
                 if (mask.start.j || mask.end.j)
                 {
@@ -1354,6 +1350,7 @@ namespace SplineTrajectory
                 state_.mapped_durations.resize(prepared_.layout.durations.size());
             }
             state_.auxiliary_vars.resize(auxiliary);
+            buffers_.encoded_durations.resize(has_auxiliary ? 0 : prepared_.layout.durations.size());
             return Status::success();
         }
 
@@ -1376,6 +1373,7 @@ namespace SplineTrajectory
             {
                 return failPreparation(input);
             }
+            snapshot.boundary = Spline::canonicalBoundary(snapshot.boundary);
             prepared_.problem = std::move(snapshot);
             prepared_.num_segments = static_cast<int>(prepared_.problem.durations.size());
             prepared_.options = options;
@@ -1508,6 +1506,7 @@ namespace SplineTrajectory
                 {
                     return reject(status);
                 }
+                state_.bc = Spline::canonicalBoundary(state_.bc);
             }
 
             // The spline verifies the resulting topology and time axis after all maps have run.
@@ -1723,6 +1722,53 @@ namespace SplineTrajectory
         {
             assert(isPrepared() && "Prepare the optimizer before requesting an initial guess");
             return prepared_.initial_variables;
+        }
+
+        /** @brief 独占工作区，仅写入时长坐标。要求全部时长自由且无辅助映射。
+         * @param durations_s 按段排列的物理时长（秒）。
+         * @param[in,out] variables 匹配布局的决策向量。
+         * @return 编码成功，或准备、布局、映射错误。失败不修改向量。
+         */
+        Status encodeDurations(const std::vector<double> &durations_s, Eigen::VectorXd &variables) const
+        {
+            return writeDurations(durations_s, 1.0, variables);
+        }
+
+        /** @brief 按准备时的初始秒数缩放，要求所有时长自由且无辅助映射。
+         * @param factor 正时间倍率。
+         * @param[in,out] variables 独占决策向量，非时间坐标保持原值。
+         * @return 编码状态，失败不写入。调用期间独占工作区。
+         */
+        Status scaleInitialDurations(double factor, Eigen::VectorXd &variables) const
+        {
+            return writeDurations(prepared_.problem.durations, factor, variables);
+        }
+
+        /** @brief 以当前已解码候选重建独立样条。
+         * @param[out] output 由调用方持有并可复用存储的样条。
+         * @return 未准备、无有效候选或重建失败时返回错误。
+         */
+        Status exportCurrentSpline(Spline &output) const
+        {
+            if (!isPrepared() || !state_.spline.isValid())
+            {
+                return {ErrorCode::InvalidState, "No current spline"};
+            }
+            return output.update(state_.durations, state_.waypoints, state_.start_time, state_.bc);
+        }
+
+        /** @brief 按指定接受点重新解码并导出，覆盖最近试探缓存。
+         * @param variables 最终决策向量。
+         * @param[out] output 调用方独立持有的样条。
+         * @return 解码或重建状态，调用期间独占工作区。
+         */
+        Status exportSpline(const Eigen::VectorXd &variables, Spline &output)
+        {
+            if (const auto status = update(variables); !status)
+            {
+                return status;
+            }
+            return exportCurrentSpline(output);
         }
 
         /** @brief Rebuild a candidate without evaluating costs; use the solver's final accepted vector after solving.
@@ -2625,111 +2671,5 @@ namespace SplineTrajectory
         return SplineOptimizer<Spline, std::decay_t<Parameterization>>(std::forward<Parameterization>(maps));
     }
 
-    /** @brief Owning finite-difference diagnostics; never part of normal objective evaluation. */
-    struct GradientCheckResult
-    {
-        Status status{ErrorCode::NotPrepared, "No successful evaluation"};
-        Eigen::VectorXd analytical;
-        Eigen::VectorXd numerical;
-        double error_norm = std::numeric_limits<double>::infinity();
-        double relative_error = std::numeric_limits<double>::infinity();
-        double max_absolute_error = std::numeric_limits<double>::infinity();
-        Eigen::Index max_error_index = -1;
-
-        /** @brief Test the result in a condition.
-         * @return True when the operation succeeded.
-         */
-        explicit operator bool() const noexcept
-        {
-            return static_cast<bool>(status);
-        }
-    };
-
-    /** @brief Compare a complete objective pullback to central differences and restore the base candidate.
-     * @param[in,out] optimizer Prepared, exclusively owned workspace.
-     * @param x Base decision coordinates.
-     * @param[in,out] objective Borrowed costs, valid for all perturbations and the final restoration.
-     * @param step Positive perturbation in decision units.
-     * @param tolerance Absolute tolerance on the Euclidean gradient error.
-     * @return Owning diagnostics. Failed candidates propagate status; the base is restored even on failure.
-     * @note This diagnostic allocates and evaluates the objective repeatedly. User exceptions propagate.
-     */
-    template <class Optimizer, class Objective>
-    GradientCheckResult checkGradients(Optimizer &optimizer, const Eigen::VectorXd &x, Objective &objective,
-                                       double step = 1e-6, double tolerance = 1e-4)
-    {
-        GradientCheckResult result;
-        if (!std::isfinite(step) || step <= 0.0 || !std::isfinite(tolerance) || tolerance <= 0.0)
-        {
-            result.status = {ErrorCode::InvalidInput,
-                             "Gradient-check step and tolerance must be finite and positive"};
-            return result;
-        }
-        result.analytical.resize(x.size());
-        result.numerical.setZero(x.size());
-        const auto base = optimizer.evaluate(x, result.analytical, objective);
-        result.status = base.status;
-        if (!base)
-        {
-            return result;
-        }
-        Eigen::VectorXd perturbed = x;
-        Eigen::VectorXd scratch(x.size());
-        for (Eigen::Index i = 0; i < x.size(); ++i)
-        {
-            // If either perturbation rounds back to the base point, the difference is meaningless.
-            const double upper = x(i) + step;
-            const double lower = x(i) - step;
-            if (!(upper > x(i) && lower < x(i)) || !std::isfinite(upper - lower))
-            {
-                result.status = {ErrorCode::NumericalFailure, "Unrepresentable finite-difference step",
-                                 static_cast<int>(i)};
-                break;
-            }
-            perturbed(i) = upper;
-            const auto plus = optimizer.evaluate(perturbed, scratch, objective);
-            if (!plus)
-            {
-                result.status = plus.status;
-                break;
-            }
-            perturbed(i) = lower;
-            const auto minus = optimizer.evaluate(perturbed, scratch, objective);
-            if (!minus)
-            {
-                result.status = minus.status;
-                break;
-            }
-            result.numerical(i) = (plus.cost - minus.cost) / (upper - lower);
-            perturbed(i) = x(i);
-        }
-
-        // Restore the base candidate even when a user map rejected a perturbation.
-        const auto restored = optimizer.evaluate(x, scratch, objective);
-        if (!restored)
-        {
-            result.status = restored.status;
-        }
-        if (!result.status)
-        {
-            return result;
-        }
-        const Eigen::VectorXd difference = result.analytical - result.numerical;
-        result.error_norm = difference.stableNorm();
-        constexpr double kRelativeScaleFloor = 1e-9;
-        result.relative_error =
-            result.error_norm / std::max(kRelativeScaleFloor, result.analytical.stableNorm());
-        result.max_absolute_error =
-            difference.size() ? difference.cwiseAbs().maxCoeff(&result.max_error_index) : 0.0;
-        if (!std::isfinite(result.error_norm))
-        {
-            result.status = {ErrorCode::NumericalFailure, "Nonfinite gradient difference"};
-        }
-        else if (result.error_norm > tolerance)
-        {
-            result.status = {ErrorCode::GradientMismatch, "Analytical and numerical gradients differ"};
-        }
-        return result;
-    }
 } // namespace SplineTrajectory
 #endif

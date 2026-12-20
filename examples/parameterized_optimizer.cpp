@@ -119,7 +119,10 @@ struct CoefficientCost
     Spline::CoefficientMatrix control_gradient;
     explicit CoefficientCost(int segments)
     {
-        hull.prepare(segments, Spline::kCoefficientCount, {0, 1});
+        if (const auto status = hull.prepare(segments, Spline::kCoefficientCount, {0, 1}); !status)
+        {
+            throw std::runtime_error(status.message);
+        }
         control_gradient.resize(hull.controls().rows(), 3);
     }
     double operator()(const SplineTrajectory::ParameterView<Spline> &state,

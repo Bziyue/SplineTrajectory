@@ -33,6 +33,17 @@
 | `SplineBSpline.hpp` | 非均匀 B 样条控制点、可选总时长变量、精确梯度与局部曲率 |
 | `SplineBandedGN.hpp` | 独立的阻尼 Gauss–Newton 求解器，支持带状主块和小规模稠密尾块 |
 
+## 插点、变时与局部优化
+
+[精确插点与保形变时](docs/trajectory.md#physical-time-and-refinement)分别使用 `insertKnots` 和
+`rescaleTime`。`ArcLengthTable` 支持按累计弦长查询折线位置和绝对时刻，
+`interpolationResiduals` 按导数阶分别报告误差。
+
+[BSplineBasis 与 BandedGNSolver](docs/bspline.md) 可优化局部控制点和可选的时间尺度。
+准备前可指定曲率容量或关闭捕获。`solveStaged` 在接受后重放曲率，无需重复采样。
+两套参数化都支持 `checkGradients` 和 `exportSpline(x, output)`。
+[带状求解示例](examples/bspline_banded_gn.cpp) 只依赖 Eigen。
+
 ## 🔁 梯度传播
 
 `spline.backward()` 将系数与独立时长偏导映射为分段时长、全部途经点（含端点）及端点导数的梯度，
@@ -67,7 +78,8 @@
 
 - `toBezier()` 创建控制点工作区。
 - 二分细分收紧局部包络，同时保持轨迹不变。
-- `prepare()` 准备转换数据，`update()` 与 `backwardAdd()` 复用工作区存储。
+- `storageRequirements()` 无分配估算冷缓存需求。调用 `prepare()` 后检查返回的 `Status`。
+- `updateChecked()` 复核转换结果。`update()` 与 `backwardAdd()` 复用已准备的存储。
 - 控制点梯度同时反传至多项式系数与分段时长。
 
 若全部控制点位于同一凸走廊内，对应的整段曲线也位于其中；速度和加速度控制点同样可以提供

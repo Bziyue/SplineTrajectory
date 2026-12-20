@@ -141,9 +141,6 @@ namespace
         require(basis.prepare(input).ok() && basis.fitFromWaypoints(input.waypoints, 5.0, x).ok(),
                 "Capture solver preparation");
         int queries = 0;
-        int trials = 0;
-        int assemblies = 0;
-        bool captured = false;
         const auto sample = [&](const BSplineSampleInfo &, const BSplineState<2> &state,
                                 BSplineSampleOutput<2> &out)
         {
@@ -152,27 +149,31 @@ namespace
             out.grad.row(0) = state.row(0);
             return out.addIsotropicCurvature(0, 1.0);
         };
-        const auto eval = [&](const Eigen::VectorXd &v, bool build, double &cost, Eigen::VectorXd &gradient,
-                              BandedArrowheadMatrix &model)
-        {
-            if (!build)
-            {
-                ++trials;
-                const Status status = basis.evaluateCapture(v, sample, cost, gradient);
-                captured = status.ok();
-                return status;
-            }
-            if (!captured)
-            {
-                return basis.evaluateWithModel(v, sample, cost, gradient, model);
-            }
-            captured = false;
-            ++assemblies;
-            return basis.assembleCapturedModel(model);
-        };
-        const auto result = solveNoMalloc(x, eval);
-        // solveNoMalloc runs two identical solves, each with one initial direct assembly.
-        require(queries == (trials + 2) * basis.quadratureNodeCount() && assemblies == 2 * result.iterations,
+        AdaptiveDampingOptions regularization;
+        regularization.minimum = 1e-8;
+        regularization.initial = regularization.minimum;
+        auto objective = makeCapturedBandedObjective(basis, sample, AdaptiveDiagonalDamping(regularization));
+        BandedGNSolver solver;
+        BandedGNOptions options;
+        options.gradient_tolerance = 1e-10;
+        options.history_size = 0;
+        BandedGNResult result;
+        const Eigen::VectorXd initial = x;
+        require(solver.solveStaged(x, objective, options, result).ok(), "Staged warm-up");
+        x = initial;
+        queries = 0;
+        Eigen::internal::set_is_malloc_allowed(false);
+        allocation_test::begin();
+        const auto status = solver.solveStaged(x, objective, options, result);
+        const auto allocations = allocation_test::end();
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(status.ok() && result.converged() && result.iterations > 0 && allocations == 0,
+                "Staged reuse");
+        require(result.initial_cost && *result.initial_cost > result.cost &&
+                    result.objective_evaluations == result.line_search_trials + 1 &&
+                    static_cast<std::size_t>(queries) ==
+                        result.objective_evaluations * basis.quadratureNodeCount() &&
+                    result.model_assemblies == static_cast<std::size_t>(result.iterations + 1),
                 "Accepted points triggered repeated sampling");
         Eigen::VectorXd gradient;
         double cost;
@@ -221,7 +222,131 @@ namespace
         Eigen::VectorXd x = Eigen::VectorXd::LinSpaced(n, 0.01, 0.2);
         const auto result = solveNoMalloc(x, eval);
         require(result.cost < 1e-19 && (x.array() - 1).abs().maxCoeff() < 1e-10, "Wrong nonlinear solution");
-        require(result.evaluations > 2 * result.iterations + 1, "Backtracking was not exercised");
+        require(result.line_search_trials > static_cast<std::size_t>(result.iterations),
+                "Backtracking was not exercised");
+    }
+
+    /** @brief 第一次方向搜索耗尽，第二次方向再回溯一次，验证模型与接受步归属。 */
+    struct RetryObjective
+    {
+        int trials = 0;
+        AcceptedStepInfo accepted{};
+        bool exhaust_capture = false;
+
+        /** @brief 构造一维单位模型并重置试探记录。
+         * @param point 初值。
+         * @param[out] cost 二次目标值。
+         * @param[out] gradient 一阶导数。
+         * @param[out] model 单位模型。
+         * @return 成功。
+         */
+        Status linearizeInitial(const Eigen::VectorXd &point, double &cost, Eigen::VectorXd &gradient,
+                                BandedArrowheadMatrix &model)
+        {
+            trials = 0;
+            cost = point.squaredNorm() / 2;
+            gradient = point;
+            model.reset(1, 0, 0);
+            model.addBandLower(0, 0, 1);
+            return {};
+        }
+
+        /** @brief 数值失败应当回溯，资源错误应立即退出。
+         * @param point 试探点。
+         * @param[out] cost 二次代价。
+         * @param[out] gradient 一阶导数。
+         * @return 前三次试探数值失败，或显式资源错误。
+         */
+        Status evaluateTrial(const Eigen::VectorXd &point, double &cost, Eigen::VectorXd &gradient)
+        {
+            ++trials;
+            if (exhaust_capture)
+            {
+                return {ErrorCode::ResourceLimit, "Capture exhausted"};
+            }
+            if (trials <= 3)
+            {
+                cost = -100;
+                gradient.setConstant(100);
+                return {ErrorCode::NumericalFailure, "Reject"};
+            }
+            cost = point.squaredNorm() / 2;
+            gradient = point;
+            return {};
+        }
+
+        /** @brief 保存本轮接受步，单位模型无需修改。
+         * @param point 接受点。
+         * @param step 方向与位移。
+         * @param[in,out] model 单位模型。
+         * @return 成功。
+         */
+        Status linearizeAccepted(const Eigen::VectorXd &point, const AcceptedStepInfo &step,
+                                 BandedArrowheadMatrix &model)
+        {
+            require(model.bandDimension() == 1 && point[0] == 0.875, "Rejected trial corrupted model");
+            accepted = step;
+            return {};
+        }
+    };
+
+    /** @brief 验证重试、提前终止、统计复位及可配置对角正则。 */
+    void checkStagedRetry()
+    {
+        BandedGNSolver solver;
+        BandedGNOptions options;
+        options.max_iterations = 1;
+        options.max_line_search = 2;
+        options.band_damping = 1;
+        options.damping_growth = 3;
+        RetryObjective objective;
+        BandedGNResult report;
+        Eigen::VectorXd point = Eigen::VectorXd::Ones(1);
+        require(solver.solveStaged(point, objective, options, report).ok() && !report.converged() &&
+                    report.reason == BandedGNStopReason::IterationLimit && report.iterations == 1 &&
+                    report.damping_retries == 1 && report.line_search_trials == 4 &&
+                    report.model_assemblies == 2 && report.objective_evaluations == 5 &&
+                    report.initial_cost == 0.5 && report.gradient_inf_norm == point[0],
+                "Wrong staged accounting");
+        const auto &step = objective.accepted;
+        require(step.iteration == 1 && step.damping_attempt == 1 && step.line_search_steps == 2 &&
+                    step.step_fraction == 0.5 && step.full_step_norm == 0.25 &&
+                    step.actual_step_norm == 0.125 && step.directional_derivative == -0.25 &&
+                    step.linear_predicted_reduction == 0.125 && step.previous_cost == 0.5 &&
+                    step.accepted_cost == report.cost,
+                "Wrong accepted direction");
+
+        // 资源错误不重试，下次求解重新开始统计。
+        objective.exhaust_capture = true;
+        point.setOnes();
+        require(solver.solveStaged(point, objective, options, report).code == ErrorCode::ResourceLimit &&
+                    report.objective_evaluations == 2 && report.model_assemblies == 1 &&
+                    report.damping_retries == 0 && point[0] == 1 && report.cost == 0.5,
+                "Staged failure modified accepted point");
+        point.setZero();
+        require(solver.solveStaged(point, objective, options, report).ok() && report.converged() &&
+                    report.objective_evaluations == 1 && !report.line_search_trials,
+                "Immediate convergence");
+
+        AdaptiveDampingOptions policy;
+        policy.minimum = 0.25;
+        policy.maximum = 4;
+        policy.full_step_fraction = 0.5;
+        AdaptiveDiagonalDamping damping(policy);
+        damping.accepted(step);
+        require(damping.value() == 0.5, "Strong progress");
+        auto short_step = step;
+        short_step.step_fraction = 0.1;
+        damping.accepted(short_step);
+        require(damping.value() == 2, "Short step");
+        short_step.step_fraction = 0.75;
+        short_step.accepted_cost = short_step.previous_cost;
+        damping.accepted(short_step);
+        damping.accepted(short_step);
+        require(damping.value() == 4, "Weak gain clamp");
+        damping.reset();
+        policy.minimum = 2;
+        require(damping.value() == 1 && !policy.isValid(), "Damping reset and validation");
     }
 
     void checkStopping()
@@ -408,6 +533,7 @@ int main()
         checkNonlinear();
         checkCapturedSolve();
         checkStopping();
+        checkStagedRetry();
         for (bool moving : {false, true})
         {
             checkTrajectory<CubicSpline2D>(moving);

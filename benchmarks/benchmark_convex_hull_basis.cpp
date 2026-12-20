@@ -134,7 +134,10 @@ namespace
                                  int subdivision_depth, std::mt19937 &generator)
     {
         Hull workspace;
-        workspace.prepare(polynomial, {derivative, subdivision_depth});
+        if (const auto status = workspace.prepare(polynomial, {derivative, subdivision_depth}); !status)
+        {
+            throw std::runtime_error(status.message);
+        }
         workspace.update(polynomial);
         const Matrix gradients = makeGradients(workspace.controls().rows(), generator);
         Matrix coefficient_gradients = Matrix::Zero(segments * (degree + 1), 3);
@@ -190,7 +193,10 @@ namespace
         auto velocity = Hull::fromPPoly(polynomial, {1, depth});
         auto acceleration = Hull::fromPPoly(polynomial, {2, depth});
         SplineTrajectory::BezierKinematicsWorkspace<3> joint;
-        joint.prepare(polynomial, depth);
+        if (const auto status = joint.prepare(polynomial, depth); !status)
+        {
+            throw std::runtime_error(status.message);
+        }
         joint.update(polynomial);
 
         const Matrix dp = makeGradients(position.controls().rows(), generator);

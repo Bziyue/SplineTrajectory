@@ -38,6 +38,7 @@
 <a class="nav-child" href="#objectives"><span data-lang="en" lang="en">Objective stages</span><span data-lang="zh" lang="zh-CN">代价阶段</span></a>
 <a class="nav-child" href="#callback-data"><span data-lang="en" lang="en">Callback data & gradients</span><span data-lang="zh" lang="zh-CN">回调数据与梯度</span></a>
 <a class="nav-child" href="#maps"><span data-lang="en" lang="en">Parameterization</span><span data-lang="zh" lang="zh-CN">参数映射</span></a>
+<a class="nav-child" href="#local-controls"><span data-lang="en" lang="en">B-splines and banded GN</span><span data-lang="zh" lang="zh-CN">B 样条与带状 GN</span></a>
 <a class="nav-child" href="#diagnostics"><span data-lang="en" lang="en">Parallelism & checks</span><span data-lang="zh" lang="zh-CN">并行与校验</span></a>
 </div>
 <div class="nav-group"><a class="nav-module" href="#hulls"><span class="nav-number">05</span><span data-lang="en" lang="en">Convex hulls</span><span data-lang="zh" lang="zh-CN">凸包转换</span></a>
@@ -48,7 +49,7 @@
 </div>
 </nav><div class="sidebar-footer">C++17 · Eigen<br><span data-lang="en" lang="en">Online &amp; offline reference</span><span data-lang="zh" lang="zh-CN">在线与离线 API 参考</span></div></aside><main id="main">
 <!-- Static SVG formulas are rendered with LaTeX and dvisvgm; data-tex retains their source. -->
-<section id="overview" class="module intro"><div class="page-heading"><h1><span data-lang="en" lang="en">API reference</span><span data-lang="zh" lang="zh-CN">API 文档</span></h1><span class="version-tag">3 headers</span></div>
+<section id="overview" class="module intro"><div class="page-heading"><h1><span data-lang="en" lang="en">API reference</span><span data-lang="zh" lang="zh-CN">API 文档</span></h1><span class="version-tag">5 headers</span></div>
 <p><span data-lang="en" lang="en">Construction, evaluation and differentiation for minimum-control-effort trajectories. Interfaces are grouped by task; the three independent spline solvers share one reference below.</span><span data-lang="zh" lang="zh-CN">最小控制量轨迹的构造、求值与梯度计算。按使用任务组织接口，三套独立样条实现的公共接口统一说明。</span></p>
 <div class="data-flow" aria-label="Data flow / 数据流"><div><span data-lang="en" lang="en">Durations · waypoints · boundaries</span><span data-lang="zh" lang="zh-CN">时长 · 插值点 · 边界</span><small><code>T, P, bc</code></small></div><b>→</b><a href="#construction">Spline<small><span data-lang="en" lang="en">Build / update</span><span data-lang="zh" lang="zh-CN">构造 / 更新</span></small></a><b>→</b><a href="#sampling">PPolyND<small><span data-lang="en" lang="en">Evaluate / sample</span><span data-lang="zh" lang="zh-CN">求值 / 采样</span></small></a><b>↔</b><a href="#adjoint"><span data-lang="en" lang="en">Costs & gradients</span><span data-lang="zh" lang="zh-CN">代价与梯度</span><small>Optimizer · Hull</small></a></div>
 <article class="subsection">
@@ -526,6 +527,18 @@ int main() {
 </tbody></table></div>
 </article>
 <article class="subsection">
+<section class="api-entry" id="time-refinement" data-search-entry>
+<h4 data-entry-title><code>SplineND · copyInput · rescaleTime · insertKnots · interpolationResiduals</code><a class="anchor" href="#time-refinement" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">kBoundaryDerivativeOrder is 1, 2 or 3. Unused derivatives are zeroed. Insert strictly ordered interior fractions on original segments. Rebuild from the returned input. Residual arrays keep separate physical units by order. Shape-preserving scaling uses derivativeScale and scaledEnergy.</span><span data-lang="zh" lang="zh-CN">有效边界最高阶为 1、2 或 3，未用导数清零。插点按原段号和开区间比例严格递增。用返回的 input 重建样条。残差按阶保留物理单位。保形缩放使用 derivativeScale 与 scaledEnergy。</span></p>
+<pre class="signature"><code>static Status validateBoundary(const Boundary&amp; boundary) noexcept;
+static Boundary canonicalBoundary(Boundary boundary) noexcept;
+static bool hasStationaryBoundary(const Boundary&amp; boundary) noexcept;
+static Status validateDuration(double seconds) noexcept;
+SplineInput&lt;DIM&gt; copyInput() const;
+Status rescaleTime(const Spline&amp; source, double factor, Spline&amp; output);
+StatusOr&lt;RefinedSplineInput&lt;DIM&gt;&gt; insertKnots(const Spline&amp; source, const std::vector&lt;KnotInsertion&gt;&amp; knots, double minimum_s = 0);
+StatusOr&lt;SplineResidualReport&gt; interpolationResiduals(const Spline&amp; source);</code></pre>
+</section>
 <h3 id="energy"><span data-lang="en" lang="en">Energy and analytical gradients</span><span data-lang="zh" lang="zh-CN">能量与解析梯度</span><a class="anchor" href="#energy" aria-label="Permalink / 固定链接">#</a></h3>
 <section class="api-entry" id="energy-value" data-search-entry>
 <h4 data-entry-title><code>energy()</code><a class="anchor" href="#energy-value" aria-label="Permalink / 固定链接">#</a></h4>
@@ -1253,6 +1266,14 @@ static PPolyND copyOf(const PPolyND&lt;DIM, SourceCapacity&gt;&amp; source);</co
 
 </article>
 <article class="subsection">
+<section class="api-entry" id="arc-length-table" data-search-entry>
+<h4 data-entry-title><code>ArcLengthTable&lt;DIM&gt;</code><a class="anchor" href="#arc-length-table" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">The owned chord table interpolates points and absolute seconds on [0, length()]. Zero length selects the start. An interior plateau selects its earliest sample. Nonfinite and out-of-range queries fail.</span><span data-lang="zh" lang="zh-CN">弦长表独立持有折线样本，距离闭区间内可插值折线位置和绝对秒数。零长取起点，内部平台取最早样本。非有限或越界查询失败。</span></p>
+<pre class="signature"><code>Status prepare(const Polynomial&amp; poly, int intervals_per_segment);
+double length() const noexcept;
+StatusOr&lt;Vector&gt; pointAtLength(double distance) const;
+StatusOr&lt;double&gt; timeAtLength(double distance) const;</code></pre>
+</section>
 <h3 id="curve-demo"><span data-lang="en" lang="en">Curve and derivative comparison</span><span data-lang="zh" lang="zh-CN">曲线与导数对照</span><a class="anchor" href="#curve-demo" aria-label="Permalink / 固定链接">#</a></h3>
 <div class="visual"><div class="visual-controls"><label for="derivative-order"><span data-lang="en" lang="en">Derivative</span><span data-lang="zh" lang="zh-CN">导数阶数</span></label><select id="derivative-order"><option value="0">p · 0</option><option value="1">v · 1</option><option value="2">a · 2</option><option value="3">jerk · 3</option><option value="4">snap · 4</option></select><div class="curve-legend"><span class="cubic">Cubic · 3</span><span class="quintic">Quintic · 5</span><span class="septic">Septic · 7</span></div></div>
 <svg id="curve-plot" viewBox="0 0 800 300" role="img" aria-labelledby="curve-title"><title id="curve-title">Spline comparison / 样条对照</title></svg>
@@ -1626,7 +1647,7 @@ struct Objective {
 </article>
 <article class="subsection">
 <h3 id="maps"><span data-lang="en" lang="en">Time, spatial & auxiliary maps</span><span data-lang="zh" lang="zh-CN">时间、空间与辅助映射</span><a class="anchor" href="#maps" aria-label="Permalink / 固定链接">#</a></h3>
-<p><span data-lang="en" lang="en">Parameterization holds time, space and auxiliary. Defaults are QuadInvTimeMap, IdentitySpatialMap&lt;D&gt;, NoAuxiliaryMap. makeOptimizer&lt;Spline&gt;(maps) owns maps by value; std::ref/std::cref explicitly borrow longer-lived objects. Keep dimensions/inverse semantics fixed until reprepare.</span><span data-lang="zh" lang="zh-CN">Parameterization 持有 time、space、auxiliary；默认 QuadInvTimeMap、IdentitySpatialMap&lt;D&gt;、NoAuxiliaryMap。makeOptimizer&lt;Spline&gt;(maps) 按值拥有映射；std::ref/std::cref 显式借用长生命周期对象。重新准备前不改变维度或逆映射语义。</span></p><section class="api-entry" id="time-map" data-search-entry>
+<p><span data-lang="en" lang="en">Parameterization holds time, space and auxiliary. Defaults are SmoothPositiveTime, IdentitySpatialMap&lt;D&gt;, NoAuxiliaryMap. makeOptimizer&lt;Spline&gt;(maps) owns maps by value; std::ref/std::cref explicitly borrow longer-lived objects. Keep dimensions/inverse semantics fixed until reprepare.</span><span data-lang="zh" lang="zh-CN">Parameterization 持有 time、space、auxiliary；默认 SmoothPositiveTime、IdentitySpatialMap&lt;D&gt;、NoAuxiliaryMap。makeOptimizer&lt;Spline&gt;(maps) 按值拥有映射；std::ref/std::cref 显式借用长生命周期对象。重新准备前不改变维度或逆映射语义。</span></p><section class="api-entry" id="time-map" data-search-entry>
 <h4 data-entry-title><code>time.forward(tau)</code><a class="anchor" href="#time-map" aria-label="Permalink / 固定链接">#</a></h4>
 <p class="api-description"><span data-lang="en" lang="en">Decode one time coordinate into a positive segment duration in seconds.</span><span data-lang="zh" lang="zh-CN">将一个时间坐标解码为正的段时长，单位为秒。</span></p>
 <pre class="signature"><code>double forward(double tau) const;</code></pre>
@@ -1712,7 +1733,7 @@ struct Objective {
 <tr id="map-status" data-search-entry><td><span data-lang="en" lang="en">Return contracts</span><span data-lang="zh" lang="zh-CN">返回契约</span></td><td><span data-lang="en" lang="en">Total time/spatial maps return values/void; rejecting maps may return StatusOr/Status. Auxiliary apply/backward return Status.</span><span data-lang="zh" lang="zh-CN">全域时间/空间映射返回值或 void；可能拒绝的映射可返回 StatusOr/Status。辅助 apply/backward 返回 Status。</span></td></tr>
 </tbody></table></div>
 <div class="table-scroll"><table><thead><tr><th><span data-lang="en" lang="en">Type / field</span><span data-lang="zh" lang="zh-CN">类型 / 字段</span></th><th><span data-lang="en" lang="en">Meaning</span><span data-lang="zh" lang="zh-CN">含义</span></th></tr></thead><tbody>
-<tr id="quad-inv-time-map" data-search-entry><td><code>QuadInvTimeMap</code></td><td><span data-lang="en" lang="en">Default smooth map from unconstrained coordinates to positive durations. Use with an unconstrained solver such as L-BFGS.</span><span data-lang="zh" lang="zh-CN">默认平滑映射，将无约束坐标映射到正时长，适合 L-BFGS 等无约束求解器。</span></td></tr>
+<tr id="smooth-positive-time" data-search-entry><td><code>SmoothPositiveTime</code></td><td><span data-lang="en" lang="en">Default smooth map from unconstrained coordinates to positive durations. Use with an unconstrained solver such as L-BFGS.</span><span data-lang="zh" lang="zh-CN">默认平滑映射，将无约束坐标映射到正时长，适合 L-BFGS 等无约束求解器。</span></td></tr>
 <tr id="identity-time-map" data-search-entry><td><code>IdentityTimeMap</code></td><td><span data-lang="en" lang="en">Decision coordinates are physical durations; forward, inverse and gradient are unchanged. Useful when the solver enforces positive duration bounds.</span><span data-lang="zh" lang="zh-CN">决策坐标直接表示物理时长，正向、逆向和梯度均原样传递，适合由求解器设置时长正下界的场景。</span></td></tr>
 <tr id="identity-spatial-map" data-search-entry><td><code>IdentitySpatialMap&lt;D&gt;</code></td><td><span data-lang="en" lang="en">D Cartesian coordinates per active waypoint; positions and their gradients pass through unchanged.</span><span data-lang="zh" lang="zh-CN">每个选中途经点使用 D 个笛卡尔坐标，位置及梯度原样传递。</span></td></tr>
 <tr id="no-auxiliary-map" data-search-entry><td><code>NoAuxiliaryMap</code></td><td><span data-lang="en" lang="en">Default: no extra coordinates or physical-parameter transformations.</span><span data-lang="zh" lang="zh-CN">默认不增加辅助坐标或物理参数变换。</span></td></tr>
@@ -1750,7 +1771,67 @@ int main() {
 <p><span data-lang="en" lang="en">The physical cost code stays the same when maps change. Preparation uses <code>inverse</code>; evaluation decodes with <code>forward</code>, applies the auxiliary map, computes costs, then calls the maps’ <code>backward</code> functions. A <code>start_time</code> gradient reaches decision variables through an auxiliary map.</span><span data-lang="zh" lang="zh-CN">更换映射时，物理代价代码保持一致。准备时调用 <code>inverse</code>；评价时通过 <code>forward</code> 解码、应用辅助映射并计算代价，再由各映射的 <code>backward</code> 传回决策梯度。<code>start_time</code> 偏导通过辅助映射传到决策变量。</span></p>
 </article>
 <article class="subsection">
+<h3 id="local-controls"><span data-lang="en" lang="en">B-splines and banded GN</span><span data-lang="zh" lang="zh-CN">B 样条与带状 GN</span></h3>
+<p class="header-ref"><code>#include "SplineBSpline.hpp"</code> · <code>#include "SplineBandedGN.hpp"</code></p>
+<section class="api-entry" id="basis-storage" data-search-entry>
+<h4 data-entry-title><code>BSplineBasis&lt;Spline&gt; · BSplineOptions · CurvatureCaptureOptions</code><a class="anchor" href="#basis-storage" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">N spans and K intervals use NK + 1 merged nodes. Capture reserves four terms per node by default. Set capture.terms_per_node to change the shared pool or capture.enabled to false to release it. energy returns unweighted energy even with zero weight. The visitor borrows info and state.</span><span data-lang="zh" lang="zh-CN">N 段、每段 K 个区间，共 NK + 1 个合并节点。捕获默认按每节点四项预留共享池。用 capture.terms_per_node 设置容量，或令 capture.enabled 为 false 释放。能量权重为零时仍可查询未加权能量。访问器仅在回调内借用节点信息与状态。</span></p>
+<pre class="signature"><code>static StatusOr&lt;BSplineStorageRequirements&gt; storageRequirements(int segments, const BSplineOptions&amp; options = {}) noexcept;
+Status prepare(const SplineInput&lt;DIM&gt;&amp; input, BSplineOptions options = {});
+EvaluationResult evaluate(const VectorXd&amp; x, VectorXd&amp; gradient, Callback&amp;&amp; callback);
+StatusOr&lt;double&gt; energy(const VectorXd&amp; x);
+Status visitQuadrature(const VectorXd&amp; x, Visitor&amp;&amp; visitor);</code></pre>
+</section>
+<section class="api-entry" id="basis-time" data-search-entry>
+<h4 data-entry-title><code>optimizesTime · minimumTimeScale · addDurationMetric</code><a class="anchor" href="#basis-time" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">Time writes preserve free controls. Fixed time or an unrepresentable value fails without changing x. Moving physical clamps can change shape. The optional time metric adds w T (s′/s)² to the time diagonal.</span><span data-lang="zh" lang="zh-CN">写入时间保留自由控制点，固定时间或数值不可表示时拒绝修改。非静止物理边界可能改变形状。时间度量向尾块对角线追加 w T (s′/s)²。</span></p>
+<pre class="signature"><code>Status setTimeScale(VectorXd&amp; x, double mean_s) const noexcept;
+Status setTotalDuration(VectorXd&amp; x, double total_s) const noexcept;
+Status scaleDuration(VectorXd&amp; x, double factor) const noexcept;
+Status addDurationMetric(const VectorXd&amp; x, double weight, Model&amp; model) const;</code></pre>
+</section>
+<section class="api-entry" id="staged-gn" data-search-entry>
+<h4 data-entry-title><code>BandedGNSolver · solveStaged · AcceptedStepInfo · BandedGNResult</code><a class="anchor" href="#staged-gn" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">linearizeInitial assembles the initial model. evaluateTrial captures without modifying it. linearizeAccepted replays accepted curvature. AdaptiveDiagonalDamping is optional. objective_evaluations excludes replay. model_assemblies, line_search_trials and damping_retries count distinct events. Check converged() after success.</span><span data-lang="zh" lang="zh-CN">linearizeInitial 组装初始模型，evaluateTrial 捕获试探曲率且不改动模型，linearizeAccepted 在接受后重放。可选 AdaptiveDiagonalDamping 正则。目标求值次数不含重放，模型组装、线搜索试探与阻尼重试分别计数。成功返回后用 converged() 判断收敛。</span></p>
+<pre class="signature"><code>auto objective = makeCapturedBandedObjective(basis, sample_cost, regularization);
+Status solveStaged(VectorXd&amp; x, Objective&amp; objective, const BandedGNOptions&amp; options, BandedGNResult&amp; report);</code></pre>
+</section>
+<details class="example"><summary><span data-lang="en" lang="en">Fit and solve with captured curvature</span><span data-lang="zh" lang="zh-CN">拟合并重放曲率求解</span></summary><pre class="example-code" data-example="staged-gn"><code>#include &quot;SplineBSpline.hpp&quot;
+#include &quot;SplineBandedGN.hpp&quot;
+
+int main()
+{
+    using namespace SplineTrajectory;
+    SplineInput&lt;2&gt; input;
+    input.durations = {1, 1};
+    input.waypoints.resize(3, 2);
+    input.waypoints &lt;&lt; 0, 0, 1, 0.5, 2, 0;
+    BSplineBasis&lt;QuinticSpline2D&gt; basis;
+    Eigen::VectorXd x;
+    if (!basis.prepare(input) || !basis.fitFromWaypoints(input.waypoints, 2, x))
+    {
+        return 1;
+    }
+    auto sample = nullptr;
+    auto objective = makeCapturedBandedObjective(basis, sample);
+    BandedGNSolver solver;
+    BandedGNResult report;
+    QuinticSpline2D output;
+    return solver.solveStaged(x, objective, {}, report) &amp;&amp; report.converged() &amp;&amp;
+           basis.exportSpline(x, output) ? 0 : 1;
+}</code></pre></details>
+</article>
+<article class="subsection">
 <h3 id="diagnostics"><span data-lang="en" lang="en">Parallel evaluation & gradient checking</span><span data-lang="zh" lang="zh-CN">并行求值与梯度校验</span><a class="anchor" href="#diagnostics" aria-label="Permalink / 固定链接">#</a></h3>
+<section class="api-entry" id="physical-writes" data-search-entry>
+<h4 data-entry-title><code>SmoothPositiveTime · PositiveDurationMap · SplineOptimizer</code><a class="anchor" href="#physical-writes" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">The checked map requires duration &gt; floor_s. Writes require all durations free and no auxiliary map. Export with the accepted x after line search. checkGradient reports absolute and relative errors and reevaluates x after perturbations.</span><span data-lang="zh" lang="zh-CN">受检查映射要求秒数严格大于 floor_s。写入要求时长全部自由且无辅助映射。线搜索后按接受点 x 导出。checkGradient 同时报告绝对与相对误差，扰动后重评 x。</span></p>
+<pre class="signature"><code>Status encodeDurations(const std::vector&lt;double&gt;&amp; seconds, Eigen::VectorXd&amp; x) const;
+Status scaleInitialDurations(double factor, Eigen::VectorXd&amp; x) const;
+Status exportSpline(const Eigen::VectorXd&amp; x, Spline&amp; output);
+Status exportCurrentSpline(Spline&amp; output) const;
+GradientCheckResult checkGradient(x, evaluate, options = {});</code></pre>
+</section>
 <section class="api-entry" id="checkGradients" data-search-entry>
 <h4 data-entry-title><code>checkGradients(optimizer, x, objective, step, tolerance)</code><a class="anchor" href="#checkGradients" aria-label="Permalink / 固定链接">#</a></h4>
 <p class="api-description"><span data-lang="en" lang="en">Allocating central differences, then restores the base candidate. Positive finite step/tolerance; tolerance applies to the Euclidean error norm. Returns status, analytical/numerical vectors, relative/error norms and worst component.</span><span data-lang="zh" lang="zh-CN">分配内存做中心差分，随后恢复基准候选。step/tolerance 正且有限；容差用于欧氏误差范数。返回状态、解析/数值向量、相对/范数误差与最差分量。</span></p>
@@ -1823,17 +1904,25 @@ static ConvexHullWorkspace fromPPoly(
 <p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span data-lang="en" lang="en">A <code>Status</code> describing the first error. Available memory still limits valid allocations.</span><span data-lang="zh" lang="zh-CN">返回描述首个错误的 <code>Status</code>。通过检查后仍需确保可用内存充足。</span></p>
 </section>
 
+<section class="api-entry" id="hull-sizing" data-search-entry>
+<h4 data-entry-title><code>HullStorageRequirements · storageRequirements · updateChecked</code><a class="anchor" href="#hull-sizing" aria-label="Permalink / 固定链接">#</a></h4>
+<p class="api-description"><span data-lang="en" lang="en">The lock-free, allocation-free query reports shared_kernel_bytes, workspace_bytes and preparation_scratch_bytes for a cold cache. Check preparation before use. All three workspaces can scan finite controls with updateChecked. The derivative norm bound uses Bernstein controls without directed rounding.</span><span data-lang="zh" lang="zh-CN">查询无锁且无分配，按冷缓存分别报告共享核、实例和准备临时矩阵的字节数。使用前检查准备状态。三个工作区均可通过 updateChecked 扫描控制点。导数范数界按 Bernstein 控制点计算，不保证向外舍入。</span></p>
+<pre class="signature"><code>static StatusOr&lt;HullStorageRequirements&gt; storageRequirements(int segments, int coefficients, HullOptions options = {}) noexcept;
+static StatusOr&lt;HullStorageRequirements&gt; storageRequirements(const Polynomial&amp; poly, HullOptions options = {}) noexcept;
+Status updateChecked(const Polynomial&amp; poly);
+StatusOr&lt;double&gt; derivativeNormBound(const Polynomial&amp; poly, int segment, DerivativeOrder order);</code></pre>
+</section>
 <section class="api-entry" id="configure" data-search-entry>
 <h4 data-entry-title><code>hull.prepare(...)</code><a class="anchor" href="#configure" aria-label="Permalink / 固定链接">#</a></h4>
 <p class="api-description"><span data-lang="en" lang="en">Prepares topology and shared immutable kernel; controls are not valid yet. May allocate and lock the kernel cache.</span><span data-lang="zh" lang="zh-CN">准备拓扑与共享不可变核，控制点尚无效。可能分配并锁定核缓存。</span></p>
-<pre class="signature"><code>void prepare(int segments, int coefficient_count, HullOptions options = {});
+<pre class="signature"><code>Status prepare(int segments, int coefficient_count, HullOptions options = {});
 template&lt;int MaxCoefficients&gt;
-void prepare(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, HullOptions options = {});</code></pre>
+Status prepare(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, HullOptions options = {});</code></pre>
 <dl class="api-parameters">
 <dt><code>segments, coefficient_count</code></dt><dd><span data-lang="en" lang="en">N source segments and K coefficients per segment; alternatively pass poly.</span><span data-lang="zh" lang="zh-CN">源段数 N 与每段系数数 K，也可直接传 poly。</span></dd>
 <dt><code>options</code></dt><dd><span data-lang="en" lang="en">Derivative order and subdivision depth.</span><span data-lang="zh" lang="zh-CN">导数阶数和细分深度。</span></dd>
 </dl>
-<p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>void</code></span></p>
+<p class="api-result"><strong><span data-lang="en" lang="en">Returns</span><span data-lang="zh" lang="zh-CN">返回</span></strong><span><code>Status</code></span></p>
 </section>
 
 <section class="api-entry" id="hull-update" data-search-entry>
@@ -1879,7 +1968,7 @@ int main() {
     Spline spline;
     if (const auto status = spline.update({1.2, 1.5}, waypoints, 0.0); !status) return 1;
     SplineTrajectory::ConvexHullWorkspace&lt;3&gt; hull;
-    hull.prepare(spline.polynomial(), {0, 1});
+    if (!hull.prepare(spline.polynomial(), {0, 1})) return 1;
     hull.update(spline.polynomial());
 
     // L = 0.5 * ||controls||^2, dL/dControls = controls.
@@ -2240,7 +2329,7 @@ void backwardActiveAdd(const CoefficientMatrix&amp; gdControls,
 <h4 data-entry-title><code>BezierKinematicsWorkspace&lt;DIM&gt;</code><a class="anchor" href="#BezierKinematicsWorkspace" aria-label="Permalink / 固定链接">#</a></h4>
 <p class="api-description"><span data-lang="en" lang="en">Compute position, velocity and acceleration controls for degree n ≥ 2 on one subdivision. Each piece occupies n + 1, n and n − 1 consecutive rows respectively. The joint adjoint adds all three contributions and their duration partials to initialized buffers.</span><span data-lang="zh" lang="zh-CN">在同一细分上计算次数 n ≥ 2 的位置、速度和加速度控制点。每个分片依次占用 n + 1、n、n − 1 行。联合反传将三组系数和时长偏导累加到已初始化的缓冲区。</span></p>
 <pre class="signature"><code>template&lt;int MaxCoefficients&gt;
-void prepare(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, int subdivision_depth = 0);
+Status prepare(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly, int subdivision_depth = 0);
 bool isPrepared() const;
 template&lt;int MaxCoefficients&gt;
 void update(const PPolyND&lt;DIM, MaxCoefficients&gt;&amp; poly);

@@ -366,7 +366,7 @@ void testVariableDimensionSpatialMap()
 {
     struct Maps
     {
-        SplineTrajectory::QuadInvTimeMap time;
+        SplineTrajectory::SmoothPositiveTime time;
         PolytopeSpatialMap space;
         SplineTrajectory::NoAuxiliaryMap auxiliary;
     };

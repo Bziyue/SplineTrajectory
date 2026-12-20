@@ -24,6 +24,81 @@ double relativeError(double actual, double expected)
            std::max({1.0, std::abs(actual), std::abs(expected)});
 }
 
+/** @brief 在首次构造核之前核对估算、固定阶伴随分界和数值失败恢复。 */
+void checkStorageAndBounds()
+{
+    using namespace SplineTrajectory;
+    const auto source = PPoly::zero({1, 2, 4}, 9);
+    Eigen::internal::set_is_malloc_allowed(false);
+    allocation_test::begin();
+    const auto eight = Hull::storageRequirements(source, {1, 2});
+    const auto nine = Hull::storageRequirements(2, 9, {0, 2});
+    const auto larger = Hull::storageRequirements(4, 9, {0, 2});
+    const auto invalid = Hull::storageRequirements(1, std::numeric_limits<int>::max());
+    const auto sum_overflow = Hull::storageRequirements(1, 900000000, {0, 1});
+    const auto allocations = allocation_test::end();
+    Eigen::internal::set_is_malloc_allowed(true);
+    require(!allocations && eight && nine && larger && !invalid && !sum_overflow, "Cold hull storage check");
+    const auto &small = eight.value();
+    const auto &large = nine.value();
+    require(small.isValid() && large.isValid() && small.total_pieces == 8 && small.controls_per_piece == 8 &&
+                small.shared_kernel_bytes == (2 * 4 * 8 * 8 + 8 + 4) * sizeof(double) &&
+                large.shared_kernel_bytes == (4 * 9 * 9 + 9 + 4) * sizeof(double),
+            "Transpose storage boundary");
+    require(small.preparation_scratch_bytes == 64 * (2 * sizeof(double) + sizeof(long double)) &&
+                large.workspace_bytes ==
+                    8 * sizeof(Hull::PieceInfo) + (8 * 9 * 3 + 2 + 2 * 9 * 4) * sizeof(double) &&
+                larger.value().workspace_bytes == 2 * large.workspace_bytes &&
+                larger.value().shared_kernel_bytes == large.shared_kernel_bytes,
+            "Hull memory categories");
+
+    // 对每阶比较独立转换和单段界，覆盖高于次数的零导数。
+    using Fixed = PPolyND<3, 8>;
+    const Matrix coefficients = Matrix::Random(8, 3);
+    const auto polynomial = Fixed::create({-1, 0.25}, coefficients, 8);
+    Hull hull;
+    BezierKinematicsWorkspace<3> joint;
+    BezierConstraintWorkspace<3> mesh;
+    require(!mesh.updateChecked(polynomial) && mesh.prepare(polynomial, {0, 2}).ok(), "Streaming mesh");
+    require(!hull.updateChecked(polynomial) && !joint.updateChecked(polynomial) &&
+                joint.prepare(polynomial).ok(),
+            "Unchecked workspace state");
+    for (int order = 0; order < 8; ++order)
+    {
+        const auto storage = Hull::storageRequirements(polynomial, {order, 0});
+        require(storage && storage.value().controls_per_piece == 8 - order &&
+                    hull.prepare(polynomial, {order, 0}).ok(),
+                "Derivative count");
+        Eigen::internal::set_is_malloc_allowed(false);
+        allocation_test::begin();
+        const auto updated = hull.updateChecked(polynomial);
+        const auto kinematics = joint.updateChecked(polynomial);
+        const auto streamed = mesh.updateChecked(polynomial);
+        const auto bound = derivativeNormBound(polynomial, 0, order);
+        const auto count = allocation_test::end();
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(!count && updated.ok() && kinematics.ok() && streamed.ok() && bound &&
+                    relativeError(bound.value(), hull.controls().rowwise().norm().maxCoeff()) < 1e-12,
+                "Bound differs from Bernstein controls or allocated");
+    }
+    require(derivativeNormBound(polynomial, 0, 8).value() == 0 && !derivativeNormBound(polynomial, 1, 1) &&
+                !derivativeNormBound(polynomial, 0, -1),
+            "Bound index");
+    auto bad = coefficients;
+    bad(0, 0) = std::numeric_limits<double>::infinity();
+    const auto nonfinite = Fixed::create({0, 1}, bad, 8);
+    require(!hull.updateChecked(source) && !hull.isValid() && !hull.updateChecked(nonfinite) &&
+                !joint.updateChecked(nonfinite) && !mesh.updateChecked(nonfinite) &&
+                !derivativeNormBound(nonfinite, 0, 0) && hull.updateChecked(polynomial).ok() &&
+                joint.updateChecked(polynomial).ok(),
+            "Checked recovery");
+    bad.setConstant(std::numeric_limits<double>::max());
+    const auto overflow = Fixed::create({0, 2}, bad, 8);
+    require(!hull.updateChecked(overflow) && !joint.updateChecked(overflow) &&
+                !derivativeNormBound(overflow, 0, 1),
+            "Nonfinite transform published");
+}
+
 PPoly makePolynomial(const std::vector<double> &durations,
                      const Matrix &coefficients,
                      int num_coefficients)
@@ -175,8 +250,7 @@ void checkWorkspaceAndPieceTimeAdjoint(std::mt19937 &generator)
     const PPoly polynomial =
         makePolynomial(durations, coefficients, num_coefficients);
     Hull workspace;
-    workspace.prepare(
-        polynomial, {2, 3});
+    require(workspace.prepare(polynomial, {2, 3}).ok(), "Hull preparation status");
     workspace.update(polynomial);
     const auto reference = Hull::fromPPoly(
         polynomial, {2, 3});
@@ -369,7 +443,7 @@ void checkJointKinematics()
         SplineTrajectory::BezierKinematicsWorkspace<3> joint;
         for (int depth : {0, 1, 4})
         {
-            joint.prepare(polynomial, depth);
+            require(joint.prepare(polynomial, depth).ok(), "Hull preparation status");
             auto position = SplineTrajectory::toBezier(polynomial, 0, depth);
             auto velocity = SplineTrajectory::toBezier(polynomial, 1, depth);
             auto acceleration = SplineTrajectory::toBezier(polynomial, 2, depth);
@@ -432,7 +506,7 @@ void checkNumericalRange()
     translated.row(2) << 0.0, 0.5, 0.0;
     const auto short_curve = PPoly::create({0.0, duration}, translated, 8);
     SplineTrajectory::BezierKinematicsWorkspace<3> joint;
-    joint.prepare(short_curve, 6);
+    require(joint.prepare(short_curve, 6).ok(), "Hull preparation status");
     joint.update(short_curve);
     require(joint.positions().bottomRows(1)(0, 0) == 1e12 + duration, "Lost displacement at a large offset");
     require(joint.velocities().bottomRows(1)(0, 1) == 1e12 + duration, "Lost velocity change at a large offset");
@@ -504,13 +578,13 @@ void checkResourceLimits()
     require(!hull.isPrepared() && !hull.isValid() && hull.controls().size() == 0, "Clear invalid topology");
     hull.update(source, {1, 1});
     require(hull.isValid(), "Restore an accepted topology");
-    hull.prepare(8192, 8, {0, 16});
+    require(!hull.prepare(8192, 8, {0, 16}), "Hull preparation status");
     require(!hull.isPrepared() && hull.numPieces() == 0, "Reject excessive leaf count before allocation");
     require(!SplineTrajectory::toBezier(source, 4, 0).isPrepared(), "Factory rejects excessive derivative");
     SplineTrajectory::BezierKinematicsWorkspace<3> joint;
-    joint.prepare(source);
+    require(joint.prepare(source).ok(), "Hull preparation status");
     require(joint.isPrepared(), "Prepare a cubic joint workspace");
-    joint.prepare(PPoly::zero({0.0, 1.0}, 2));
+    require(!joint.prepare(PPoly::zero({0.0, 1.0}, 2)), "Hull preparation status");
     require(!joint.isPrepared(), "Joint controls require degree two or higher");
 }
 
@@ -558,7 +632,7 @@ void checkActiveKinematics()
         const Matrix coefficients = Matrix::Random(3 * count, 3);
         const auto polynomial = makePolynomial({0.8, 1.2, 0.5}, coefficients, count);
         SplineTrajectory::BezierKinematicsWorkspace<3> joint;
-        joint.prepare(polynomial, 2);
+        require(joint.prepare(polynomial, 2).ok(), "Hull preparation status");
         joint.update(polynomial);
 
         for (const auto &active : selections)
@@ -731,9 +805,8 @@ void checkFixedTopologyEigenAllocationFree()
         durations, waypoints, 0.25, boundary); !status) { throw std::runtime_error(status.message); }
 
     Hull hull;
-    hull.prepare(
-        spline.numSegments(), Spline::kCoefficientCount,
-        {1, 2});
+    require(hull.prepare(spline.numSegments(), Spline::kCoefficientCount, {1, 2}).ok(),
+            "Hull preparation status");
     hull.update(spline.polynomial());
 
     SplineMatrix control_gradients =
@@ -773,6 +846,7 @@ int main()
 {
     return spline_test::run("test_convex_hull", []
     {
+        checkStorageAndBounds();
         std::mt19937 generator(42);
         constexpr int num_coefficients = 8;
         Matrix coefficients(2 * num_coefficients, 3);
@@ -780,25 +854,18 @@ int main()
         for (Eigen::Index row = 0; row < coefficients.rows(); ++row)
             for (Eigen::Index col = 0; col < coefficients.cols(); ++col)
                 coefficients(row, col) = normal(generator);
-        const PPoly polynomial =
-            makePolynomial({0.83, 1.17}, coefficients, num_coefficients);
+        const PPoly polynomial = makePolynomial({0.83, 1.17}, coefficients, num_coefficients);
 
         for (int derivative = 0; derivative < num_coefficients; ++derivative)
         {
-            checkRepresentationValues(
-                polynomial, derivative, 3);
+            checkRepresentationValues(polynomial, derivative, 3);
         }
 
-        checkBackward(
-            0, 3, generator);
-        checkBackward(
-            2, 2, generator);
-        checkBackward(
-            6, 1, generator);
-        checkBackward(
-            3, 2, generator);
-        checkBackward(
-            7, 1, generator);
+        checkBackward(0, 3, generator);
+        checkBackward(2, 2, generator);
+        checkBackward(6, 1, generator);
+        checkBackward(3, 2, generator);
+        checkBackward(7, 1, generator);
         checkWorkspaceAndPieceTimeAdjoint(generator);
         checkUpdateWithOptions();
         checkActivePieces();
@@ -812,6 +879,5 @@ int main()
         checkBezierDimensions<1>();
         checkBezierDimensions<2>();
         checkBezierDimensions<3>();
-
     });
 }

@@ -250,7 +250,7 @@ void checkDurationWeight()
     using namespace SplineTrajectory;
     struct Parameterization
     {
-        QuadInvTimeMap time;
+        SmoothPositiveTime time;
         IdentitySpatialMap<3> space;
         SharedMap auxiliary;
     };
@@ -272,6 +272,9 @@ void checkDurationWeight()
             options.duration_weight = weight;
             require(bool(builtin.prepare(input, options, empty)), "prepare built-in duration weight");
             auto x = builtin.initialGuess();
+            require(!builtin.scaleInitialDurations(2, x) && !builtin.encodeDurations(input.durations, x) &&
+                        x == builtin.initialGuess(),
+                    "Auxiliary map allowed a partial time rewrite");
             x.array() += 0.05;
             x(builtin.layout().auxiliary_offset) = 0.2;
             x(builtin.layout().auxiliary_offset + 1) = -0.3;
@@ -340,7 +343,7 @@ void checkSharedVariables()
     using Spline = QuinticSplineND<3>;
     struct Parameterization
     {
-        QuadInvTimeMap time;
+        SmoothPositiveTime time;
         IdentitySpatialMap<3> space;
         SharedMap auxiliary;
     };
@@ -386,14 +389,14 @@ void checkSharedVariables()
 
 }
 
-struct RejectingTimeMap : SplineTrajectory::QuadInvTimeMap
+struct RejectingTimeMap : SplineTrajectory::SmoothPositiveTime
 {
     SplineTrajectory::StatusOr<double> forward(double value) const
     {
         if (value == 42.0)
             return SplineTrajectory::Status{SplineTrajectory::ErrorCode::InvalidInput, "Rejected duration coordinate"};
         if (value == 43.0) return -1.0; // A successful map must still produce positive durations.
-        return QuadInvTimeMap::forward(value);
+        return SmoothPositiveTime::forward(value);
     }
 };
 
@@ -447,10 +450,62 @@ void checkFailureRecovery()
     require(allocation_test::end() == 0, "failed candidates and valid retries reuse standard heap storage");
 }
 
+/** @brief 校验时长写回的原子性和按最终接受点导出的语义。 */
+void checkDurationEncoding()
+{
+    using namespace SplineTrajectory;
+    using Curve = QuinticSpline3D;
+    struct Maps
+    {
+        PositiveDurationMap time{0.1};
+        IdentitySpatialMap<3> space;
+        NoAuxiliaryMap auxiliary;
+    };
+    auto optimizer = makeOptimizer<Curve>(Maps{});
+    auto input = problem<Curve>();
+    input.boundary.start.j.setConstant(std::numeric_limits<double>::quiet_NaN());
+    Curve output;
+    NoObjective objective;
+    require(!optimizer.exportCurrentSpline(output) && optimizer.prepare(input, objective).ok(),
+            "Prepare encoding");
+    const auto accepted = optimizer.initialGuess();
+    auto variables = accepted;
+    const std::vector<double> durations{2, 3};
+    const std::vector<double> invalid{2, 0.1};
+    allocation_test::begin();
+    Eigen::internal::set_is_malloc_allowed(false);
+    const auto rejected = optimizer.encodeDurations(invalid, variables);
+    require(!rejected && variables == accepted, "Partial time write");
+    const auto encoded = optimizer.encodeDurations(durations, variables);
+    require(encoded.ok() && optimizer.update(variables).ok(), "Encode durations");
+    const auto scaled = optimizer.scaleInitialDurations(2, variables);
+    Eigen::internal::set_is_malloc_allowed(true);
+    require(allocation_test::end() == 0 && scaled.ok() &&
+                variables.tail(variables.size() - 2) == accepted.tail(accepted.size() - 2),
+            "Time write allocated or changed other coordinates");
+    require(optimizer.exportCurrentSpline(output).ok() && std::abs(output.duration() - 5) < 1e-12 &&
+                output.boundary().start.j.isZero(),
+            "Current export");
+    require(optimizer.exportSpline(variables, output).ok() &&
+                std::abs(output.durations()[1] - 2 * input.durations[1]) < 1e-12,
+            "Scale did not use initial durations");
+    require(optimizer.exportSpline(accepted, output).ok() && output.waypoints() == input.waypoints &&
+                std::abs(output.durations()[0] - input.durations[0]) < 1e-12,
+            "Accepted export stale");
+    OptimizerOptions options;
+    options.mask.durations = {1, 0};
+    require(optimizer.prepare(input, options, objective).ok(), "Masked preparation");
+    variables = optimizer.initialGuess();
+    require(!optimizer.scaleInitialDurations(2, variables) &&
+                !optimizer.encodeDurations(durations, variables) && variables == optimizer.initialGuess(),
+            "Masked write");
+}
+
 int main()
 {
     return spline_test::run("test_optimizer_contracts", []
     {
+        checkDurationEncoding();
         checkCompleteGradient<SplineTrajectory::CubicSplineND<3>, 0>();
         checkCompleteGradient<SplineTrajectory::QuinticSplineND<3>, 2>();
         checkCompleteGradient<SplineTrajectory::SepticSplineND<3>, 3>();

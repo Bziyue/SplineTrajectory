@@ -74,7 +74,7 @@ struct PositionPenalty {
 };
 
 /** @brief Scalar form of the native positive-time map, matching its forward/inverse/pullback formulas. */
-using TimeMap = SplineTrajectory::QuadInvTimeMap;
+using TimeMap = SplineTrajectory::SmoothPositiveTime;
 
 /** @brief Allocation-free native normalized-square box map, or Cartesian coordinates for ESDF. */
 struct SpatialMap {

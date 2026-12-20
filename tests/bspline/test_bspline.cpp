@@ -87,7 +87,7 @@ namespace
 
     /** @brief Exercise both hot paths, then perturb every component separately. */
     template <class Spline, class Callback>
-    void checkGradients(BSplineBasis<Spline> &basis, Eigen::VectorXd x, Callback callback)
+    void checkEvaluations(BSplineBasis<Spline> &basis, Eigen::VectorXd x, Callback callback)
     {
         Eigen::VectorXd first, second;
         DenseModel model;
@@ -110,19 +110,15 @@ namespace
         require(one.ok() && two.ok() && allocations == 0, "Hot evaluation failed or allocated");
         require(f == g && first == second, "First derivatives differ with model");
         require(model.h.rows() == x.size() && model.h.allFinite(), "Invalid model dimensions or values");
+        const auto checked = checkGradient(x, [&](const Eigen::VectorXd &point, Eigen::VectorXd &gradient)
+        {
+            callback = {};
+            return basis.evaluate(point, gradient, callback);
+        }, {3e-6, 3e-6, 1e-6 * std::max(1.0, first.stableNorm())});
+        require(checked.status.ok(), "Shared gradient diagnostic failed");
         for (int i = 0; i < x.size(); ++i)
         {
-            const double center = x(i);
-            const double step = 3e-6 * std::max(1.0, std::abs(center));
-            double plus, minus;
-            x(i) = center + step;
-            callback = {};
-            require(basis.evaluate(x, callback, plus, second).ok(), "Positive perturbation failed");
-            x(i) = center - step;
-            callback = {};
-            require(basis.evaluate(x, callback, minus, second).ok(), "Negative perturbation failed");
-            x(i) = center;
-            close(first(i), (plus - minus) / (2 * step), 1e-6, "Decision gradient");
+            close(first(i), checked.numerical(i), 1e-6, "Decision gradient");
         }
     }
 
@@ -196,7 +192,7 @@ namespace
             close(durations[i], input.durations[i], 1e-12, "Physical segment duration");
         }
         close(sum, n, 1e-12, "Knot normalization");
-        PiecewisePolynomial<dim> direct;
+        PPolyND<dim> direct;
         require(basis.exportPolynomial(x, direct).ok() && basis.exportSpline(x, exported).ok(), "Export failed");
         require(basis.fitFromSpline(exported, fitted).ok(), "Round trip fit failed");
         for (int i = 0; i < x.size(); ++i)
@@ -255,8 +251,8 @@ namespace
             return Status::success();
         };
         require(basis.evaluate(x, inspect, energy, gradient).ok(), "Quadrature sample mismatch");
-        checkGradients(basis, x, nullptr);
-        checkGradients(basis, x, Penalty<dim>{});
+        checkEvaluations(basis, x, nullptr);
+        checkEvaluations(basis, x, Penalty<dim>{});
     }
 
     template <class Spline>
@@ -305,7 +301,7 @@ namespace
         const int count = basis.quadratureNodeCount();
         const auto residuals = [&](const Eigen::VectorXd &candidate)
         {
-            PiecewisePolynomial<dim> poly;
+            PPolyND<dim> poly;
             require(basis.exportPolynomial(candidate, poly).ok(), "Residual export");
             Eigen::VectorXd residual(count + n * 4 * dim);
             for (int k = 0; k < count; ++k)
@@ -557,6 +553,43 @@ namespace
         require(overflow.code == ErrorCode::ResourceLimit && allocations == 0 && std::isinf(cost) && g.isZero() &&
                 !basis.assembleCapturedModel(model), "Overflow published a partial model or allocated");
         require(basis.evaluateWithModel(x, fill, cost, g, model).ok(), "Capture limit restricted direct assembly");
+
+        // 容量跨节点共享，启用时应与直接组装逐项相同。
+        BSplineOptions options;
+        DenseModel direct;
+        for (int budget : {4, 5, 7})
+        {
+            per_node = budget;
+            options.capture.terms_per_node = budget;
+            const auto storage = basis.storageRequirements(3, options);
+            require(storage && storage.value().isValid() && storage.value().node_count == 25 &&
+                        storage.value().capture_capacity == 25U * budget,
+                    "Wrong capture budget");
+            require(basis.prepare(input, options).ok() &&
+                        basis.evaluateWithModel(x, fill, cost, g, direct).ok(),
+                    "Prepare capture budget");
+            allocation_test::begin();
+            Eigen::internal::set_is_malloc_allowed(false);
+            const auto capture_status = basis.evaluateCapture(x, fill, cost, g);
+            const auto replay_status = basis.assembleCapturedModel(model);
+            Eigen::internal::set_is_malloc_allowed(true);
+            require(allocation_test::end() == 0 && capture_status.ok() && replay_status.ok() &&
+                        direct.h == model.h,
+                    "Configured capture changed model or allocated");
+        }
+        options.capture.terms_per_node = std::numeric_limits<std::size_t>::max();
+        require(basis.storageRequirements(3, options).status().code == ErrorCode::ResourceLimit &&
+                    !basis.prepare(input, options),
+                "Capture size overflow");
+        options.capture.enabled = false;
+        const auto disabled = basis.storageRequirements(3, options);
+        require(disabled && disabled.value().capture_bytes == 0 && disabled.value().capture_capacity == 0 &&
+                    basis.prepare(input, options).ok() && basis.evaluate(x, g, fill).ok() &&
+                    basis.evaluateWithModel(x, fill, cost, g, model).ok() &&
+                    basis.evaluateCapture(x, fill, cost, g).code == ErrorCode::InvalidState &&
+                    std::isinf(cost) && g.isZero() && !basis.assembleCapturedModel(model),
+                "Disabled capture");
+        require(basis.prepare(input).ok(), "Restore default capture");
         const auto reject = [](const auto &, const auto &, auto &)
         {
             return Status{ErrorCode::InvalidState, "Rejected capture"};
@@ -565,6 +598,81 @@ namespace
                 !basis.assembleCapturedModel(model), "Failed callback preserved stale capture");
         require(basis.evaluateCapture(x, nullptr, cost, g).ok() && basis.prepare(input).ok() &&
                 !basis.assembleCapturedModel(model), "Repreparation preserved stale capture");
+    }
+
+    /** @brief 检查物理时长写入、未加权能量、求积访问和时间度量。 */
+    void checkPhysicalTime()
+    {
+        using Basis = BSplineBasis<QuinticSpline2D>;
+        Basis basis;
+        BSplineOptions options;
+        options.energy_weight = 0;
+        options.min_segment_duration = 0.25;
+        auto input = makeInput<2>(3, 1, true);
+        input.boundary.end.j.setConstant(std::numeric_limits<double>::infinity());
+        QuinticSpline2D spline;
+        Eigen::VectorXd variables, gradient;
+        require(!basis.setTimeScale(variables, 1) && spline.update(input).ok() &&
+                    basis.prepare(input, options).ok() && basis.fitFromSpline(spline, variables).ok(),
+                "Fixed basis");
+        const auto fixed = variables;
+        require(!basis.optimizesTime() && !basis.setTotalDuration(variables, 8) && variables == fixed,
+                "Fixed time modified");
+        options.optimize_time = true;
+        require(basis.prepare(input, options).ok() && basis.fitFromSpline(spline, variables).ok() &&
+                    basis.optimizesTime(),
+                "Time fit");
+        const auto initial = variables;
+        const auto &ratios = basis.knotRatios();
+        close(basis.minimumTimeScale(),
+              options.min_segment_duration / *std::min_element(ratios.begin(), ratios.end()), 1e-14,
+              "Time floor");
+        require(!basis.setTimeScale(variables, basis.minimumTimeScale()) &&
+                    !basis.scaleDuration(variables, -1) &&
+                    !basis.setTotalDuration(variables, std::numeric_limits<double>::infinity()) &&
+                    variables == initial,
+                "Rejected duration changed decision");
+        Eigen::VectorXd wrong;
+        require(!basis.setTimeScale(wrong, 2), "Accepted incorrect dimension");
+
+        // 零权重下仍应能访问物理能量，且不必重建样条。
+        DenseModel model;
+        model.reset(variables.size() - 1, basis.halfBandwidth(), 1);
+        double measure = 0;
+        int visits = 0;
+        auto visitor = [&](const BSplineSampleInfo &info, const Basis::State &state)
+        {
+            require(info.node_index == visits++ && state.allFinite(), "Invalid sample");
+            measure += info.weight;
+        };
+        auto callback = nullptr;
+        gradient.resize(variables.size());
+        Eigen::internal::set_is_malloc_allowed(false);
+        allocation_test::begin();
+        const auto energy = basis.energy(variables);
+        const auto visited = basis.visitQuadrature(variables, visitor);
+        const auto evaluated = basis.evaluate(variables, gradient, callback);
+        const auto metric = basis.addDurationMetric(variables, 2, model);
+        const auto total = basis.setTotalDuration(variables, 9);
+        const auto scaled = basis.scaleDuration(variables, 0.5);
+        const auto allocations = allocation_test::end();
+        Eigen::internal::set_is_malloc_allowed(true);
+        require(!allocations && energy && visited.ok() && evaluated && evaluated.cost == 0 &&
+                    gradient.isZero() && metric.ok() && total.ok() && scaled.ok() &&
+                    visits == basis.quadratureNodeCount(),
+                "Read-only access");
+        close(energy.value(), spline.energy(), 1e-10, "Unweighted energy");
+        close(measure, spline.duration(), 1e-13, "Quadrature duration");
+        close(model.h(model.band, model.band),
+              2 * measure * std::pow(basis.timeScaleDerivative(initial) / basis.timeScale(initial), 2), 1e-13,
+              "Duration metric");
+        close(basis.totalDuration(variables), 4.5, 1e-13, "Scaled physical time");
+        require(variables.head(model.band) == initial.head(model.band) &&
+                    checkGradients(basis, variables, callback),
+                "Time write changed free controls");
+        require(!basis.visitQuadrature(variables, [](const auto &, const auto &)
+        { return Status{ErrorCode::InvalidInput, "Stop"}; }),
+                "Visitor error lost");
     }
 
     void checkContracts()
@@ -643,7 +751,7 @@ namespace
                 "Short time fit");
         require(x(x.size() - 1) < 0.0 && basis.knotRatios()[1] == 0.5, "Explicit ratios or inverse time");
         close(basis.totalDuration(x), 2.4, 1e-12, "Short time round trip");
-        checkGradients(basis, x, Penalty<2>{});
+        checkEvaluations(basis, x, Penalty<2>{});
         x(x.size() - 1) = -100;
         std::vector<double> durations;
         require(basis.segmentDurations(x, durations).ok() && durations[1] > options.min_segment_duration,
@@ -659,6 +767,7 @@ int main()
     return spline_test::run("B-spline", []
     {
         checkContracts();
+        checkPhysicalTime();
         checkCaptureContracts();
         for (bool moving : {false, true})
         {

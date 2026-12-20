@@ -34,6 +34,17 @@ The library is organized into five public headers:
 | `SplineBSpline.hpp` | Nonuniform B-spline controls, optional total time, exact gradients and local curvature |
 | `SplineBandedGN.hpp` | Independent damped Gauss–Newton solver for banded systems with a small dense tail |
 
+## Refinement and local optimization
+
+Use [insertKnots and rescaleTime](docs/trajectory.md#physical-time-and-refinement) to refine a
+trajectory or stretch its time axis while preserving shape. `ArcLengthTable` provides inverse
+chord-length queries. `interpolationResiduals` reports errors by derivative order.
+
+[BSplineBasis and BandedGNSolver](docs/bspline.md) optimize local controls and an optional
+time scale. Choose a capture budget before preparation. `solveStaged` replays accepted
+curvature without another sampling pass. Both parameterizations support `checkGradients` and
+`exportSpline(x, output)`. The [example](examples/bspline_banded_gn.cpp) uses only Eigen.
+
 ## 🔁 Gradient Propagation
 
 `spline.backward()` maps coefficient and independent duration partials to gradients of
@@ -72,7 +83,8 @@ Bezier control points without changing the represented curve.
 
 - `toBezier()` creates a control-point workspace.
 - Binary subdivision produces tighter local bounds while preserving the trajectory.
-- `prepare()` prepares conversion data; `update()` and `backwardAdd()` reuse workspace storage.
+- `storageRequirements()` estimates cold-cache storage without allocating. Check the Status from `prepare()`.
+- `updateChecked()` validates numeric results. Repeated `update()` and `backwardAdd()` reuse storage.
 - Control-point gradients propagate to both polynomial coefficients and segment durations.
 
 If all controls lie in a convex corridor, the entire corresponding curve piece lies in it.

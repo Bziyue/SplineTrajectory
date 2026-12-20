@@ -8,10 +8,11 @@ cmake --build build --parallel
 
 | Directory / CTest label | Coverage |
 | --- | --- |
-| `trajectory/` / `trajectory` | Polynomials, sampling and object lifetimes |
+| `trajectory/` / `trajectory` | Polynomials, sampling, boundary orders, exact insertion, scaling, residuals and inverse chord length |
 | `gradients/` / `gradients` | Energy, waypoint, duration and boundary derivatives, including nonuniform meshes and solver transitions |
 | `optimizer/` / `optimizer` | Objective composition, maps, workspace and numerical failures |
-| `convex_hull/` / `convex_hull` | Bezier values, subdivision and adjoints |
+| `convex_hull/` / `convex_hull` | Cold storage estimates, checked conversion, derivative bounds, subdivision and adjoints |
+| `bspline/` / `bspline` | Capture budgets, physical time, merged quadrature, energy, arrowhead solves and staged GN retries |
 | `compile/` / `compile` | Public headers, callback signatures, English/Chinese README programs and API-page programs |
 | `support/` | Shared checks and allocation counters |
 | `../examples/` / `examples` | Runnable examples and objective gradients |
@@ -30,6 +31,10 @@ Assertion-dependent checks remain enabled in Release; numerical-failure tests al
 
 Optimizer allocation checks cover prepared success and rejected-candidate recovery for all three
 spline families, using both standard heap counters and Eigen's runtime no-malloc guard.
+
+The B-spline, banded GN and hull tests guard hot operations with both allocation counters.
+They compare direct and replayed models, exercise capacity exhaustion and recovery, and verify
+that rejected trials preserve the accepted model. The compile fixture checks all five headers.
 
 The API-page check also validates anchors, local assets and repository links without network access.
 Mark each complete HTML program with `pre[data-example="unique-name"]` so it is compiled and run.

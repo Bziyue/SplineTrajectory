@@ -118,7 +118,8 @@ void checkHull()
     ConvexHullWorkspace<1> h1;
     ConvexHullWorkspace<3> h3;
     require(!h1.isPrepared() && !h1.isValid(), "Default hull state");
-    h1.prepare(p1); h3.prepare(p3);
+    require(h1.prepare(p1).ok(), "Hull preparation status");
+    require(h3.prepare(p3).ok(), "Hull preparation status");
     require(h1.isPrepared() && !h1.isValid() && h1.matches(p1, {}), "Configured hull state");
     require(detail::HullKernelFactory::acquireKernel(4, 0, 0) ==
             detail::HullKernelFactory::acquireKernel(4, 0, 0), "Identical kernels must be shared across spatial dimensions");

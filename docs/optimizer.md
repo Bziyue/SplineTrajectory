@@ -192,7 +192,7 @@ adds to the already accumulated decision gradient. All callback views expire whe
 
 A parameterization has `time`, `space`, and `auxiliary` members. Use `NoAuxiliaryMap` for an unused
 auxiliary role. Construct `SplineOptimizer<Spline, MyParameterization> optimizer(maps)` or use
-`makeOptimizer<Spline>(maps)`. Default roles are `QuadInvTimeMap`, `IdentitySpatialMap<D>` and
+`makeOptimizer<Spline>(maps)`. Default roles are `SmoothPositiveTime`, `IdentitySpatialMap<D>` and
 `NoAuxiliaryMap`; `IdentityTimeMap` is also provided. Maps are owned by value unless explicitly
 borrowed with `std::ref/std::cref` (either individual roles or the whole parameterization).
 Owned maps are queried through const access. Keep borrowed objects alive and dimensions/inverse
@@ -273,3 +273,32 @@ Parallel failure reporting chooses the first failed segment in segment order.
 central differences and restores the base candidate even after a rejected perturbation. It returns
 analytic/numeric gradients, norm/relative/max errors, offending index and status. Printing belongs
 to the caller. Previous API names are covered in the [migration guide](api_migration.md).
+
+## Physical duration writes and export
+
+`SmoothPositiveTime` supplies the shared quadratic positive map, inverse, derivative and
+pullback. For nonpositive coordinates it evaluates the derivative as (1 − τ) φ(τ)²,
+avoiding overflow from squaring the denominator. `PositiveDurationMap{floor_s}` adds a
+finite nonnegative lower bound. Its checked forward and inverse return `StatusOr<double>`.
+Values at or below the floor and values rounded back to it are rejected.
+
+`encodeDurations(seconds, x)` writes a full vector of physical segment durations.
+`scaleInitialDurations(factor, x)` always starts from the prepared input. Both require
+all durations to be free and `NoAuxiliaryMap`. They use the installed time map and
+exclusive scratch. A rejected write leaves x unchanged. Other coordinates are preserved.
+
+`exportSpline(x, output)` decodes the supplied accepted coordinates, then rebuilds the
+independent output. `exportCurrentSpline(output)` uses the last successfully built
+candidate and fails after invalidation. A solver can reject its last evaluation, so prefer
+the explicit x overload for delivery. Neither export evaluates the objective.
+
+## Shared gradient diagnostics
+
+`checkGradient(x, evaluate, options)` expects `evaluate(x, gradient) -> EvaluationResult`.
+For coordinate i it uses the larger of the absolute step and the relative step times
+|xᵢ|. Both perturbations must be distinct from the base point. After perturbing, the
+checker reevaluates the original point even when a trial failed. `absolute_tolerance`
+applies to the Euclidean error. `relative_error` divides this error by the larger of
+`relative_scale_floor` and the analytic gradient norm. The result also identifies the
+largest component error. The convenience function `checkGradients` works with both
+this optimizer and [BSplineBasis](bspline.md).

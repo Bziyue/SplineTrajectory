@@ -55,6 +55,31 @@ namespace SplineTrajectory
         int subdivision_depth = 0;
     };
 
+    /** @brief 冷缓存数值数组负载，不计分配器、容器头、缓存索引和调用方输出。 */
+    struct HullStorageRequirements
+    {
+        std::size_t shared_kernel_bytes = 0;
+        std::size_t workspace_bytes = 0;
+        std::size_t preparation_scratch_bytes = 0;
+        int source_segments = 0;
+        int source_coefficients = 0;
+        int pieces_per_segment = 0;
+        int controls_per_piece = 0;
+        int total_pieces = 0;
+
+        /** @brief 检查正尺寸和分片数的一致性。
+         * @return 拓扑与负载均非空且一致时为真。
+         */
+        bool isValid() const noexcept
+        {
+            return source_segments > 0 && controls_per_piece > 0 &&
+                   controls_per_piece <= source_coefficients && pieces_per_segment > 0 && total_pieces > 0 &&
+                   total_pieces % source_segments == 0 &&
+                   total_pieces / source_segments == pieces_per_segment && shared_kernel_bytes &&
+                   workspace_bytes && preparation_scratch_bytes;
+        }
+    };
+
     namespace detail
     {
         /** @brief Topology-only conversion data, shared as const across dimensions and workspaces. */
@@ -451,20 +476,81 @@ namespace SplineTrajectory
             return Status::success();
         }
 
+        /** @brief 无分配、无锁估算共享核、独占存储及构造临时矩阵，始终按冷缓存计。
+         * @param segments 原始段数。
+         * @param coefficients 每段系数数。
+         * @param options 导数阶及二分深度。
+         * @return 数组字节数，或拓扑、乘加溢出错误。
+         */
+        static StatusOr<HullStorageRequirements> storageRequirements(int segments, int coefficients,
+                                                                     HullOptions options = {}) noexcept
+        {
+            if (auto status = validateTopology(segments, coefficients, options); !status)
+            {
+                return status;
+            }
+            HullStorageRequirements storage;
+            storage.source_segments = segments;
+            storage.source_coefficients = coefficients;
+            storage.pieces_per_segment = 1 << options.subdivision_depth;
+            storage.controls_per_piece = coefficients - options.derivative_order.value();
+            storage.total_pieces = segments * storage.pieces_per_segment;
+
+            // validateTopology 已验证各矩阵维数相乘安全。低阶核额外保存转置。
+            const std::size_t count = storage.controls_per_piece;
+            const std::size_t leaves = storage.pieces_per_segment;
+            const std::size_t square = count * count;
+            const std::size_t copies = count <= detail::ConvexHullKernel::kMaxFixedControls ? 2 : 1;
+            using detail::addStorage;
+            auto &shared = storage.shared_kernel_bytes;
+            auto &owned = storage.workspace_bytes;
+            auto &scratch = storage.preparation_scratch_bytes;
+            constexpr auto scalar = sizeof(double);
+            constexpr auto point = DIM * scalar;
+            if (!addStorage(shared, square * leaves, copies * scalar) ||
+                !addStorage(shared, count + leaves, scalar) ||
+                !addStorage(owned, storage.total_pieces, sizeof(PieceInfo)) ||
+                !addStorage(owned, storage.total_pieces * count, point) ||
+                !addStorage(owned, segments, scalar) ||
+                !addStorage(owned, segments * count, scalar + point) ||
+                !addStorage(scratch, square, scalar) ||
+                (leaves > 1 && !addStorage(scratch, square, sizeof(long double) + scalar)))
+            {
+                return Status{ErrorCode::ResourceLimit, "Hull storage sum overflows"};
+            }
+            return storage;
+        }
+
+        /** @brief 从有效多项式读取拓扑，不访问共享缓存。
+         * @param polynomial 仅在本次调用期间借用的源。
+         * @param options 物理导数阶及二分深度。
+         * @return 冷缓存数组负载或源、拓扑错误。
+         */
+        template <int MaxCoefficients>
+        static StatusOr<HullStorageRequirements> storageRequirements(
+            const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options = {}) noexcept
+        {
+            if (!polynomial.isValid())
+            {
+                return Status{ErrorCode::InvalidInput, "Invalid hull source"};
+            }
+            return storageRequirements(polynomial.numSegments(), polynomial.coefficientCount(), options);
+        }
+
         /** @brief Allocate a fixed topology and acquire its immutable conversion kernel.
          * @param num_source_segments Positive source segment count.
          * @param source_num_coeffs Positive source coefficient count per segment.
          * @param options Physical derivative order and binary subdivision depth.
          * @note Topology sizes must fit supported indices and available memory.
          * @note A topology rejected by validateTopology() clears the workspace without allocating.
-         * @note Successful preparation leaves isPrepared() true and isValid() false.
+         * @return 成功时已准备但尚无数值，拓扑或资源失败清空工作区。
          */
-        void prepare(int num_source_segments, int source_num_coeffs, HullOptions options = {})
+        Status prepare(int num_source_segments, int source_num_coeffs, HullOptions options = {})
         {
-            if (!validateTopology(num_source_segments, source_num_coeffs, options))
+            if (auto storage = storageRequirements(num_source_segments, source_num_coeffs, options); !storage)
             {
                 *this = {};
-                return;
+                return storage.status();
             }
             // Acquire before resizing so that an exception cannot publish partially prepared storage.
             initialized_ = false;
@@ -497,6 +583,7 @@ namespace SplineTrajectory
                 }
             }
             kernel_ = std::move(kernel);
+            return {};
         }
 
         /** @brief Update numeric data with fixed topology, without allocation or locking.
@@ -513,6 +600,38 @@ namespace SplineTrajectory
             update(polynomial.breakpoints(), polynomial.coefficients());
         }
 
+        /** @brief 诊断路径检查拓扑、源系数、时间及转换结果。失败后可复用已准备的存储。
+         * @param polynomial 本次独占更新期间只读的源。
+         * @return 成功时发布控制点，失败时撤销有效标记。
+         */
+        template <int MaxCoefficients>
+        Status updateChecked(const PPolyND<DIM, MaxCoefficients> &polynomial)
+        {
+            initialized_ = false;
+            if (!isPrepared())
+            {
+                return {ErrorCode::NotPrepared, "Hull not prepared"};
+            }
+            if (const auto status =
+                    validateSource(polynomial, num_source_segments_, kernel_->source_num_coeffs);
+                !status)
+            {
+                return status;
+            }
+
+            update(polynomial);
+            initialized_ = detail::allFinite(controls_) && detail::allFinite(coefficient_scales_) &&
+                           detail::allFinite(normalized_derivative_) &&
+                           std::all_of(pieces_.begin(), pieces_.end(), [](const PieceInfo &piece) {
+                return std::isfinite(piece.start_time) && piece.duration > 0 && std::isfinite(piece.duration);
+            });
+            if (!initialized_)
+            {
+                return {ErrorCode::NumericalFailure, "Unrepresentable hull controls or times"};
+            }
+            return {};
+        }
+
         /** @brief Update with explicit options, preparing storage only when topology or options change.
          * @param polynomial Valid source polynomial, borrowed for this call.
          * @param options Physical derivative order and subdivision depth.
@@ -524,8 +643,7 @@ namespace SplineTrajectory
         {
             if (!matches(polynomial, options))
             {
-                prepare(polynomial, options);
-                if (!isPrepared())
+                if (!prepare(polynomial, options))
                 {
                     return;
                 }
@@ -567,12 +685,17 @@ namespace SplineTrajectory
          * @param polynomial Valid source; only its topology is read during this call.
          * @param options Physical derivative order and subdivision depth.
          * @note Topology sizes must fit supported indices and available memory.
-         * @note Requires exclusive workspace access; the source is neither retained nor changed.
+         * @return 成功时已准备，输入或拓扑失败清空工作区。
          */
         template <int MaxCoefficients>
-        void prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options = {})
+        Status prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options = {})
         {
-            prepare(polynomial.numSegments(), polynomial.coefficientCount(), options);
+            if (!polynomial.isValid())
+            {
+                *this = {};
+                return {ErrorCode::InvalidInput, "Invalid hull source"};
+            }
+            return prepare(polynomial.numSegments(), polynomial.coefficientCount(), options);
         }
 
         /** @brief Inspect the physical derivative used for controls.
@@ -910,6 +1033,40 @@ namespace SplineTrajectory
         std::vector<PieceInfo> pieces_;
         std::shared_ptr<const detail::ConvexHullKernel> kernel_;
 
+        /** @brief 校验已准备拓扑的行数、段时间及系数。
+         * @param polynomial 调用期间借用的源。
+         * @param segments 已经验证的原段数。
+         * @param count 每段已验证的系数数。
+         * @return 拓扑不匹配或物理输入非法时失败。
+         */
+        template <int MaxCoefficients>
+        static Status validateSource(const PPolyND<DIM, MaxCoefficients> &polynomial, int segments, int count)
+        {
+            if (!polynomial.isValid() || polynomial.numSegments() != segments ||
+                polynomial.coefficientCount() != count)
+            {
+                return {ErrorCode::DimensionMismatch, "Hull source mismatch"};
+            }
+            if (polynomial.coefficients().rows() != segments * count)
+            {
+                return {ErrorCode::DimensionMismatch, "Hull coefficient matrix size mismatch"};
+            }
+            for (int segment = 0; segment < segments; ++segment)
+            {
+                const double duration = polynomial[segment].duration();
+                if (!(duration > 0) || !std::isfinite(duration))
+                {
+                    return {ErrorCode::InvalidInput, "Invalid hull duration", segment};
+                }
+            }
+            if (!detail::allFinite(polynomial.coefficients()))
+            {
+                return {ErrorCode::InvalidInput, "Nonfinite hull source"};
+            }
+
+            return {};
+        }
+
         /** @brief Check the index contract shared by both sparse pullbacks.
          * @param pieces Nonempty selection in global piece order.
          * @return True for strictly increasing indices within this workspace.
@@ -1179,6 +1336,59 @@ namespace SplineTrajectory
         }
     };
 
+    /** @brief 由单段 Bernstein 导数控制点给出欧氏范数浮点界，不保证向外舍入。
+     * @param polynomial 借用的有效源，系数按局部秒数升幂排列。
+     * @param segment_index 从零开始的原段号。
+     * @param derivative 非负物理导数阶，超过次数时为零。
+     * @return 控制点最大模，或段号、非有限转换错误。仅使用定长栈向量。
+     */
+    template <int DIM, int MaxCoefficients>
+    StatusOr<double> derivativeNormBound(const PPolyND<DIM, MaxCoefficients> &polynomial, int segment_index,
+                                         DerivativeOrder derivative)
+    {
+        if (!polynomial.isValid() || segment_index < 0 || segment_index >= polynomial.numSegments() ||
+            derivative.value() < 0)
+        {
+            return Status{ErrorCode::OutOfRange, "Invalid segment or derivative"};
+        }
+        const auto piece = polynomial[segment_index];
+        const auto coefficients = piece.coefficients();
+        if (!detail::allFinite(coefficients))
+        {
+            return Status{ErrorCode::InvalidInput, "Nonfinite coefficients"};
+        }
+        const int order = derivative.value();
+        const int degree = polynomial.coefficientCount() - 1 - order;
+        double bound = 0;
+        for (int i = 0; i <= degree; ++i)
+        {
+            // 递推 C(i,k)/C(degree,k)、时长幂及下降阶乘的乘积，无需生成转换矩阵。
+            using Row = Eigen::Matrix<long double, 1, DIM>;
+            Row control = Row::Zero();
+            long double factor = 1;
+            for (int k = 2; k <= order; ++k)
+            {
+                factor *= k;
+            }
+            for (int k = 0; k <= i; ++k)
+            {
+                control += factor * coefficients.row(k + order).template cast<long double>();
+                if (k < i)
+                {
+                    factor *= static_cast<long double>(piece.duration()) * (i - k) / (degree - k) *
+                              (order + k + 1) / (k + 1);
+                }
+            }
+            const double norm = static_cast<double>(control.stableNorm());
+            if (!std::isfinite(norm))
+            {
+                return Status{ErrorCode::NumericalFailure, "Nonfinite Bernstein bound", segment_index};
+            }
+            bound = std::max(bound, norm);
+        }
+        return bound;
+    }
+
     /** @brief Visit a fixed Bezier mesh while pruning branches with provably zero cost and gradient.
      * @tparam DIM Spatial dimension of each control point.
      * @note Each level uses the same power restriction as a dense hull at that depth. Only one node's
@@ -1200,15 +1410,19 @@ namespace SplineTrajectory
         Status prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, HullOptions options)
         {
             const int count = polynomial.coefficientCount();
-            const auto status = Hull::validateTopology(polynomial.numSegments(), count, options);
-            if (!status)
+            const auto storage = Hull::storageRequirements(polynomial, options);
+            if (!storage)
             {
                 *this = {};
-                return status;
+                return storage.status();
             }
 
             // The normalized powers are shared by every node of a source segment.
-            segment_.prepare(1, count, {options.derivative_order, 0});
+            if (auto prepared = segment_.prepare(1, count, {options.derivative_order, 0}); !prepared)
+            {
+                *this = {};
+                return prepared;
+            }
             levels_.resize(options.subdivision_depth + 1);
             levels_.front() = segment_.kernel_;
             partials_.resize(segment_.controlsPerPiece(), DIM);
@@ -1219,6 +1433,34 @@ namespace SplineTrajectory
             }
             segments_ = polynomial.numSegments();
             return Status::success();
+        }
+
+        /** @brief 独占工作区，按流式布局检查全部叶片，调用结束后不保留整张网格。
+         * @param polynomial 本次遍历借用的源。
+         * @return 准备、拓扑、数值错误或成功。失败后可用原拓扑重试。
+         */
+        template <int MaxCoefficients>
+        Status updateChecked(const PPolyND<DIM, MaxCoefficients> &polynomial)
+        {
+            if (levels_.empty())
+            {
+                return {ErrorCode::NotPrepared, "Constraint workspace not prepared"};
+            }
+            if (auto status = Hull::validateSource(polynomial, segments_, levels_.front()->source_num_coeffs);
+                !status)
+            {
+                return status;
+            }
+
+            Status result;
+            visitLeaves(polynomial, nullptr, [&](int piece, const CoefficientMatrix &controls)
+            {
+                if (result && !detail::allFinite(controls))
+                {
+                    result = {ErrorCode::NumericalFailure, "Nonfinite leaf controls", piece};
+                }
+            });
+            return result;
         }
 
         /** @brief Visit unresolved leaves in the original segment-major order without allocating.
@@ -1387,25 +1629,31 @@ namespace SplineTrajectory
         /** @brief Allocate all three control sets and the acceleration adjoint scratch buffer.
          * @param polynomial Valid source polynomial of degree at least two.
          * @param subdivision_depth Binary subdivision depth shared by all three derivatives.
-         * @note As with Hull::prepare(), call update() before inspecting controls or applying the adjoint.
+         * @return 成功后需更新才能访问控制点，源或拓扑错误清空工作区。
          */
         template <int MaxCoefficients>
-        void prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, int subdivision_depth = 0)
+        Status prepare(const PPolyND<DIM, MaxCoefficients> &polynomial, int subdivision_depth = 0)
         {
-            // Position has the largest row count. Check it before allocating the smaller acceleration hull.
-            if (polynomial.coefficientCount() < 3 ||
-                !Hull::validateTopology(polynomial.numSegments(), polynomial.coefficientCount(),
-                                        {Deriv::Pos, subdivision_depth}))
+            // 位置控制点最多，先验证对应的最大行数。
+            const auto storage = Hull::storageRequirements(polynomial, {Deriv::Pos, subdivision_depth});
+            if (!storage || polynomial.coefficientCount() < 3)
             {
                 *this = {};
-                return;
+                return storage ? Status{ErrorCode::InvalidInput, "Expected degree at least two"}
+                               : storage.status();
             }
-            acceleration_hull_.prepare(polynomial, {Deriv::Acc, subdivision_depth});
+            if (auto status = acceleration_hull_.prepare(polynomial, {Deriv::Acc, subdivision_depth});
+                !status)
+            {
+                *this = {};
+                return status;
+            }
             const Eigen::Index pieces = acceleration_hull_.numPieces();
             const int degree = acceleration_hull_.sourceDegree();
             positions_.resize(pieces * (degree + 1), DIM);
             velocities_.resize(pieces * degree, DIM);
             acceleration_partials_.resize(pieces * (degree - 1), DIM);
+            return {};
         }
 
         /** @brief Check that all three control sets have an accepted topology.
@@ -1424,6 +1672,36 @@ namespace SplineTrajectory
         void update(const PPolyND<DIM, MaxCoefficients> &polynomial)
         {
             acceleration_hull_.update(polynomial);
+            integrateControls(polynomial);
+        }
+
+        /** @brief 检查加速度凸包并验证两次积分的有限性。
+         * @param polynomial 在本次独占更新中借用的同拓扑源。
+         * @return 准备、输入、转换或积分错误，成功时三套控制点均可用。
+         */
+        template <int MaxCoefficients>
+        Status updateChecked(const PPolyND<DIM, MaxCoefficients> &polynomial)
+        {
+            if (auto status = acceleration_hull_.updateChecked(polynomial); !status)
+            {
+                return status;
+            }
+            integrateControls(polynomial);
+            if (!detail::allFinite(positions_) || !detail::allFinite(velocities_))
+            {
+                acceleration_hull_.initialized_ = false;
+                return {ErrorCode::NumericalFailure, "Nonfinite integrated controls"};
+            }
+            return {};
+        }
+
+    private:
+        /** @brief 对已更新的加速度积分，按原段重置初值。
+         * @param polynomial 与加速度凸包一致的有效源。
+         */
+        template <int MaxCoefficients>
+        void integrateControls(const PPolyND<DIM, MaxCoefficients> &polynomial)
+        {
             const auto &coefficients = polynomial.coefficients();
             const int degree = acceleration_hull_.sourceDegree();
             const int leaves = acceleration_hull_.piecesPerSegment();
@@ -1461,6 +1739,7 @@ namespace SplineTrajectory
             }
         }
 
+    public:
         /** @brief Borrow the shared subdivision and its physical timing.
          * @return Acceleration workspace with piece indices common to all three outputs.
          */

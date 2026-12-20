@@ -201,11 +201,15 @@ auto partial = position.backward(grad_controls);
 `controls()` 的行按 piece-major 排列；每个 piece 连续占用
 `degree()+1` 行。表示对象只用于读取控制点和反传，不承担轨迹采样。
 
-优化循环应复用 Workspace：
+`storageRequirements()` 按冷缓存分别报告共享核、实例和准备临时矩阵的字节数。
+预算还需另计分配器、缓存管理及调用方的缓冲。三个工作区的 `prepare()` 都返回状态。
+`updateChecked()` 适合复核拓扑及数值。固定拓扑的优化循环可复用已准备的工作区。
 
 ```cpp
 SplineTrajectory::ConvexHullWorkspace<3> hull;
-hull.prepare(ppoly, {1, 2});
+const auto storage = hull.storageRequirements(ppoly, {1, 2});
+if (!storage) return storage.status();
+if (auto status = hull.prepare(ppoly, {1, 2}); !status) return status;
 
 // 每次迭代：不改变 topology，不重新分配。
 hull.update(spline.polynomial());

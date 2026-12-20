@@ -1,6 +1,8 @@
 // Compile as a downstream C++17 consumer. Only documented names belong in this file.
 #include "SplineConvexHull.hpp"
 #include "SplineOptimizer.hpp"
+#include "SplineBSpline.hpp"
+#include "SplineBandedGN.hpp"
 
 #include <type_traits>
 #include <utility>
@@ -74,3 +76,78 @@ static_assert(std::is_same_v<Controls, const Matrix &>);
 static_assert(std::is_same_v<decltype(declval<const Joint &>().velocities()), Controls>);
 static_assert(std::is_void_v<Active>);
 static_assert(std::is_same_v<PreparedMesh, api::Status>);
+
+using Basis = api::BSplineBasis<Spline>;
+using Model = api::BandedArrowheadMatrix;
+using Solver = api::BandedGNSolver;
+using Report = api::BandedGNResult;
+using Sample = std::nullptr_t;
+using Stage = decltype(api::makeCapturedBandedObjective(declval<Basis &>(), declval<Sample &>(),
+                                                        declval<api::AdaptiveDiagonalDamping>()));
+static_assert(std::is_same_v<decltype(Spline::canonicalBoundary(declval<const Boundary &>())), Boundary>);
+static_assert(std::is_same_v<decltype(declval<const Spline &>().copyInput()), Input>);
+static_assert(std::is_same_v<decltype(api::insertKnots(declval<const Spline &>(), {})),
+                             api::StatusOr<api::RefinedSplineInput<3>>>);
+static_assert(
+    std::is_same_v<decltype(Hull::storageRequirements(1, 8)), api::StatusOr<api::HullStorageRequirements>>);
+static_assert(std::is_same_v<decltype(declval<Hull &>().prepare(1, 8)), api::Status>);
+static_assert(
+    std::is_same_v<decltype(declval<Joint &>().prepare(declval<const Spline::Polynomial &>())), api::Status>);
+static_assert(std::is_same_v<decltype(declval<Hull &>().updateChecked(declval<const Spline::Polynomial &>())),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<Optimizer &>().exportSpline(declval<const Variables &>(),
+                                                                          declval<Spline &>())),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(api::BSplineOptions::capture), api::CurvatureCaptureOptions>);
+static_assert(std::is_same_v<decltype(Basis::storageRequirements(3, {})),
+                             api::StatusOr<api::BSplineStorageRequirements>>);
+static_assert(std::is_same_v<decltype(declval<Basis &>().evaluate(
+                                 declval<const Variables &>(), declval<Variables &>(), declval<Sample &>())),
+                             api::EvaluationResult>);
+static_assert(
+    std::is_same_v<decltype(declval<Basis &>().energy(declval<const Variables &>())), api::StatusOr<double>>);
+static_assert(std::is_same_v<decltype(declval<const Basis &>().setTotalDuration(declval<Variables &>(), 1.0)),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<const Basis &>().addDurationMetric(declval<const Variables &>(),
+                                                                                 1.0, declval<Model &>())),
+                             api::Status>);
+static_assert(
+    std::is_same_v<decltype(declval<Basis &>().assembleCapturedModel(declval<Model &>())), api::Status>);
+static_assert(std::is_same_v<decltype(declval<Solver &>().solveStaged(
+                                 declval<Variables &>(), declval<Stage &>(), {}, declval<Report &>())),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(Report::initial_cost), std::optional<double>>);
+static_assert(std::is_same_v<decltype(declval<const Report &>().converged()), bool>);
+static_assert(std::is_same_v<decltype(api::AcceptedStepInfo::full_step_norm), double>);
+
+static_assert(
+    std::is_same_v<decltype(declval<Constraints &>().updateChecked(declval<const Spline::Polynomial &>())),
+                   api::Status>);
+static_assert(
+    std::is_same_v<decltype(declval<Joint &>().updateChecked(declval<const Spline::Polynomial &>())),
+                   api::Status>);
+static_assert(std::is_same_v<decltype(api::derivativeNormBound(declval<const Spline::Polynomial &>(), 0,
+                                                               api::Deriv::Vel)),
+                             api::StatusOr<double>>);
+static_assert(
+    std::is_same_v<decltype(declval<const Optimizer &>().scaleInitialDurations(1.0, declval<Variables &>())),
+                   api::Status>);
+static_assert(std::is_same_v<decltype(declval<const Optimizer &>().encodeDurations(
+                                 declval<const std::vector<double> &>(), declval<Variables &>())),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<const Optimizer &>().exportCurrentSpline(declval<Spline &>())),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<const Basis &>().scaleDuration(declval<Variables &>(), 1.0)),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<const Basis &>().setTimeScale(declval<Variables &>(), 1.0)),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<const Basis &>().minimumTimeScale()), double>);
+static_assert(std::is_same_v<decltype(declval<const Basis &>().optimizesTime()), bool>);
+using Visitor = api::Status (*)(const api::BSplineSampleInfo &, const Basis::State &);
+static_assert(std::is_same_v<decltype(declval<Basis &>().visitQuadrature(declval<const Variables &>(),
+                                                                         declval<Visitor>())),
+                             api::Status>);
+static_assert(std::is_same_v<decltype(declval<Stage &>().linearizeAccepted(
+                                 declval<const Variables &>(), declval<const api::AcceptedStepInfo &>(),
+                                 declval<Model &>())),
+                             api::Status>);
