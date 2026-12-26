@@ -759,11 +759,6 @@ namespace SplineTrajectory
          */
         inline double derivativeFactor(int n, int k) const
         {
-            if constexpr (kHasFixedCapacity && kCapacity <= kStaticFactorMaxOrder)
-            {
-                return kStaticDerivativeFactorTable_[n][k];
-            }
-            // Dynamic polynomials may exceed the table in either dimension.
             if (n >= 0 && n < kStaticFactorMaxOrder && k >= 0 && k <= n)
             {
                 return kStaticDerivativeFactorTable_[n][k];
@@ -776,16 +771,126 @@ namespace SplineTrajectory
             return factor;
         }
 
-        /** @brief Evaluate one piece with Horner's rule, without allocating or changing storage.
+        /** @brief Scalar binary64 Estrin polynomial evaluation for 1..8 coefficients. */
+        template <int Rem, typename CoeffFn>
+        EIGEN_ALWAYS_INLINE static double evalEstrinScalar(double t, double t2, double t4, CoeffFn &&c)
+        {
+            static_assert(Rem >= 1 && Rem <= 8);
+            if constexpr (Rem == 1)
+            {
+                return c(0);
+            }
+            else if constexpr (Rem == 2)
+            {
+                return c(0) + t * c(1);
+            }
+            else if constexpr (Rem == 3)
+            {
+                return (c(0) + t * c(1)) + t2 * c(2);
+            }
+            else if constexpr (Rem == 4)
+            {
+                return (c(0) + t * c(1)) + t2 * (c(2) + t * c(3));
+            }
+            else if constexpr (Rem == 5)
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) + t4 * c(4);
+            }
+            else if constexpr (Rem == 6)
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) + t4 * (c(4) + t * c(5));
+            }
+            else if constexpr (Rem == 7)
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) +
+                       t4 * ((c(4) + t * c(5)) + t2 * c(6));
+            }
+            else
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) +
+                       t4 * ((c(4) + t * c(5)) + t2 * (c(6) + t * c(7)));
+            }
+        }
+
+        template <int Count, int Order>
+        EIGEN_ALWAYS_INLINE Vector evaluateSegmentEstrinStatic(int segment_idx, double t, double t2,
+                                                               double t4) const
+        {
+            constexpr int kRem = Count - Order;
+            if constexpr (kRem <= 0)
+            {
+                return Vector::Zero();
+            }
+            else
+            {
+                const double *base = coefficients_.data() + (segment_idx * Count + Order) * DIM;
+                Vector out;
+                for (int axis = 0; axis < DIM; ++axis)
+                {
+                    out[axis] = evalEstrinScalar<kRem>(t, t2, t4, [&](int i) -> double {
+                        return kStaticDerivativeFactorTable_[Order + i][Order] * base[i * DIM + axis];
+                    });
+                }
+                return out;
+            }
+        }
+
+        /** @brief Evaluate one piece with Estrin's scheme (fixed degrees <= 7) or Horner's rule.
          * @param segment_idx Valid piece index in this polynomial.
          * @param t Local physical time in seconds, measured from the piece's left endpoint.
          * @param derivative_order Physical derivative order; out-of-degree orders produce zero.
          * @return Derivative in the caller's coordinates; the source must remain unmodified.
          */
         template <int Count>
-        inline Vector evaluateSegmentHorner(int segment_idx, double t, int derivative_order) const
+        EIGEN_ALWAYS_INLINE Vector evaluateSegmentHorner(int segment_idx, double t, int derivative_order) const
         {
             assert(derivative_order >= 0);
+            if constexpr (Count != Eigen::Dynamic && Count <= 8)
+            {
+                if (derivative_order >= Count)
+                {
+                    return Vector::Zero();
+                }
+                const double t2 = t * t;
+                const double t4 = t2 * t2;
+                switch (derivative_order)
+                {
+                case 0:
+                    return evaluateSegmentEstrinStatic<Count, 0>(segment_idx, t, t2, t4);
+                case 1:
+                    if constexpr (Count > 1)
+                        return evaluateSegmentEstrinStatic<Count, 1>(segment_idx, t, t2, t4);
+                    break;
+                case 2:
+                    if constexpr (Count > 2)
+                        return evaluateSegmentEstrinStatic<Count, 2>(segment_idx, t, t2, t4);
+                    break;
+                case 3:
+                    if constexpr (Count > 3)
+                        return evaluateSegmentEstrinStatic<Count, 3>(segment_idx, t, t2, t4);
+                    break;
+                case 4:
+                    if constexpr (Count > 4)
+                        return evaluateSegmentEstrinStatic<Count, 4>(segment_idx, t, t2, t4);
+                    break;
+                case 5:
+                    if constexpr (Count > 5)
+                        return evaluateSegmentEstrinStatic<Count, 5>(segment_idx, t, t2, t4);
+                    break;
+                case 6:
+                    if constexpr (Count > 6)
+                        return evaluateSegmentEstrinStatic<Count, 6>(segment_idx, t, t2, t4);
+                    break;
+                case 7:
+                    if constexpr (Count > 7)
+                        return evaluateSegmentEstrinStatic<Count, 7>(segment_idx, t, t2, t4);
+                    break;
+                default:
+                    break;
+                }
+                return Vector::Zero();
+            }
+
             const int count = Count == Eigen::Dynamic ? num_coeffs_ : Count;
             if (derivative_order >= count)
             {
@@ -803,13 +908,13 @@ namespace SplineTrajectory
             return result;
         }
 
-        /** @brief Select a fixed Horner bound only when actual degree fills the static capacity.
+        /** @brief Select a fixed bound only when actual degree fills the static capacity.
          * @param segment_idx Valid piece index.
          * @param t Local physical seconds.
          * @param derivative_order Nonnegative physical derivative order.
          * @return Owned derivative; reduced-degree and dynamic polynomials use their actual count.
          */
-        inline Vector evaluateSegmentHorner(int segment_idx, double t, int derivative_order) const
+        EIGEN_ALWAYS_INLINE Vector evaluateSegmentHorner(int segment_idx, double t, int derivative_order) const
         {
             if constexpr (kHasFixedCapacity)
             {
@@ -833,6 +938,26 @@ namespace SplineTrajectory
         {
             static_assert(MAX_DERIVATIVE >= 0, "Derivative order must be nonnegative");
             Derivatives<MAX_DERIVATIVE> values;
+            if constexpr (kHasFixedCapacity && kCapacity <= 8)
+            {
+                if (num_coeffs_ == kCapacity)
+                {
+                    const double t2 = local_time * local_time;
+                    const double t4 = t2 * t2;
+                    values[0] = evaluateSegmentEstrinStatic<kCapacity, 0>(segment, local_time, t2, t4);
+                    if constexpr (MAX_DERIVATIVE >= 1)
+                        values[1] = evaluateSegmentEstrinStatic<kCapacity, 1>(segment, local_time, t2, t4);
+                    if constexpr (MAX_DERIVATIVE >= 2)
+                        values[2] = evaluateSegmentEstrinStatic<kCapacity, 2>(segment, local_time, t2, t4);
+                    if constexpr (MAX_DERIVATIVE >= 3)
+                        values[3] = evaluateSegmentEstrinStatic<kCapacity, 3>(segment, local_time, t2, t4);
+                    for (int d = 4; d <= MAX_DERIVATIVE; ++d)
+                    {
+                        values[d] = evaluateSegmentHorner<kCapacity>(segment, local_time, d);
+                    }
+                    return values;
+                }
+            }
             for (int d = 0; d <= MAX_DERIVATIVE; ++d)
             {
                 values[d] = evaluateSegmentHorner(segment, local_time, d);
@@ -870,7 +995,75 @@ namespace SplineTrajectory
                    (!check_right || (times < breakpoints_[segment + 1]).all());
         }
 
-        /** @brief Evaluate one derivative at several local times with independent Horner recurrences.
+        /** @brief Evaluate a fixed-length Estrin tree across a SIMD time block. */
+        template <int Rem, int Width, typename CoeffFn>
+        EIGEN_ALWAYS_INLINE static TimeBlock<Width> evalEstrinBlock(const TimeBlock<Width> &t,
+                                                                    const TimeBlock<Width> &t2,
+                                                                    const TimeBlock<Width> &t4,
+                                                                    CoeffFn &&c)
+        {
+            static_assert(Rem >= 1 && Rem <= 8);
+            if constexpr (Rem == 1)
+            {
+                return TimeBlock<Width>::Constant(c(0));
+            }
+            else if constexpr (Rem == 2)
+            {
+                return c(0) + t * c(1);
+            }
+            else if constexpr (Rem == 3)
+            {
+                return (c(0) + t * c(1)) + t2 * c(2);
+            }
+            else if constexpr (Rem == 4)
+            {
+                return (c(0) + t * c(1)) + t2 * (c(2) + t * c(3));
+            }
+            else if constexpr (Rem == 5)
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) + t4 * c(4);
+            }
+            else if constexpr (Rem == 6)
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) + t4 * (c(4) + t * c(5));
+            }
+            else if constexpr (Rem == 7)
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) +
+                       t4 * ((c(4) + t * c(5)) + t2 * c(6));
+            }
+            else
+            {
+                return ((c(0) + t * c(1)) + t2 * (c(2) + t * c(3))) +
+                       t4 * ((c(4) + t * c(5)) + t2 * (c(6) + t * c(7)));
+            }
+        }
+
+        template <int Count, int Order, int Width, class Matrix>
+        EIGEN_ALWAYS_INLINE void writeTimeBlockStatic(int segment, const TimeBlock<Width> &local,
+                                                      const TimeBlock<Width> &local2,
+                                                      const TimeBlock<Width> &local4,
+                                                      Eigen::Index first, Matrix &output) const
+        {
+            constexpr int kRem = Count - Order;
+            if constexpr (kRem <= 0)
+            {
+                output.template middleRows<Width>(first).setZero();
+            }
+            else
+            {
+                const double *base = coefficients_.data() + (segment * Count + Order) * DIM;
+                for (int axis = 0; axis < DIM; ++axis)
+                {
+                    TimeBlock<Width> value = evalEstrinBlock<kRem>(local, local2, local4, [&](int i) -> double {
+                        return kStaticDerivativeFactorTable_[Order + i][Order] * base[i * DIM + axis];
+                    });
+                    output.col(axis).template segment<Width>(first) = value.matrix();
+                }
+            }
+        }
+
+        /** @brief Evaluate one derivative at several local times with Estrin (fixed degrees <= 7) or Horner.
          * @tparam Count Actual coefficient count or Eigen::Dynamic for a runtime degree.
          * @param segment Common source piece.
          * @param local Local physical times in seconds for this piece.
@@ -882,6 +1075,53 @@ namespace SplineTrajectory
         EIGEN_ALWAYS_INLINE void writeTimeBlock(int segment, const TimeBlock<Width> &local, int order,
                                                 Eigen::Index first, Matrix &output) const
         {
+            if constexpr (Count != Eigen::Dynamic && Count <= 8)
+            {
+                if (order >= Count)
+                {
+                    output.template middleRows<Width>(first).setZero();
+                    return;
+                }
+                const TimeBlock<Width> local2 = local * local;
+                const TimeBlock<Width> local4 = local2 * local2;
+                switch (order)
+                {
+                case 0:
+                    writeTimeBlockStatic<Count, 0>(segment, local, local2, local4, first, output);
+                    return;
+                case 1:
+                    if constexpr (Count > 1)
+                        writeTimeBlockStatic<Count, 1>(segment, local, local2, local4, first, output);
+                    return;
+                case 2:
+                    if constexpr (Count > 2)
+                        writeTimeBlockStatic<Count, 2>(segment, local, local2, local4, first, output);
+                    return;
+                case 3:
+                    if constexpr (Count > 3)
+                        writeTimeBlockStatic<Count, 3>(segment, local, local2, local4, first, output);
+                    return;
+                case 4:
+                    if constexpr (Count > 4)
+                        writeTimeBlockStatic<Count, 4>(segment, local, local2, local4, first, output);
+                    return;
+                case 5:
+                    if constexpr (Count > 5)
+                        writeTimeBlockStatic<Count, 5>(segment, local, local2, local4, first, output);
+                    return;
+                case 6:
+                    if constexpr (Count > 6)
+                        writeTimeBlockStatic<Count, 6>(segment, local, local2, local4, first, output);
+                    return;
+                case 7:
+                    if constexpr (Count > 7)
+                        writeTimeBlockStatic<Count, 7>(segment, local, local2, local4, first, output);
+                    return;
+                default:
+                    return;
+                }
+            }
+
             const int count = Count == Eigen::Dynamic ? num_coeffs_ : Count;
             if (order >= count)
             {
