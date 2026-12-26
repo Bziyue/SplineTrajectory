@@ -176,6 +176,98 @@ int main() {
         printPass("Sequential derivative sampling");
     }
 
+    {
+        auto checkFixedMatchesDynamic = [](auto fixed_poly, const PPolyND<3>& dyn_poly, double t,
+                                           const std::string& label) {
+            const Eigen::Vector3d expected = dyn_poly.evaluate(t, 0);
+            const Eigen::Vector3d actual = fixed_poly.evaluate(t, 0);
+            if (!actual.allFinite() || !expected.allFinite() ||
+                (actual - expected).norm() > 1e-12 * std::max(1.0, expected.norm())) {
+                std::cerr << "Expected: " << expected.transpose() << "\nActual:   " << actual.transpose() << std::endl;
+                printFail(label, "Single evaluation mismatch");
+            }
+            const auto expected_d = dyn_poly.evaluateDerivatives<3>(t);
+            const auto actual_d = fixed_poly.template evaluateDerivatives<3>(t);
+            for (int d = 0; d <= 3; ++d) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double exp_v = expected_d[d][axis];
+                    const double act_v = actual_d[d][axis];
+                    if (std::isfinite(exp_v)) {
+                        if (!std::isfinite(act_v) ||
+                            std::abs(act_v - exp_v) > 1e-12 * std::max(1.0, std::abs(exp_v))) {
+                            printFail(label, "evaluateDerivatives finite mismatch");
+                        }
+                    } else if (std::isnan(exp_v) != std::isnan(act_v) ||
+                               std::isinf(exp_v) != std::isinf(act_v)) {
+                        printFail(label, "evaluateDerivatives non-finite mismatch");
+                    }
+                }
+            }
+            std::vector<double> times(8, t);
+            PPolyND<3>::CoefficientMatrix dyn_batch(8, 3);
+            typename decltype(fixed_poly)::CoefficientMatrix fixed_batch(8, 3);
+            dyn_poly.evaluate(times, dyn_batch, 0);
+            fixed_poly.evaluate(times, fixed_batch, 0);
+            if (!fixed_batch.allFinite() ||
+                (fixed_batch - dyn_batch).norm() > 1e-12 * std::max(1.0, dyn_batch.norm())) {
+                printFail(label, "Batch evaluation mismatch");
+            }
+        };
+
+        // Power overflow (t^4 = inf at t = 1e80) with zero and tiny high-order terms
+        {
+            PPolyND<3, 6>::CoefficientMatrix c = PPolyND<3, 6>::CoefficientMatrix::Zero(6, 3);
+            c.row(0) = Eigen::RowVector3d(102.0, 0.0, 0.0);
+            checkFixedMatchesDynamic(PPolyND<3, 6>::create({0.0, 1.0}, c, 6),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 6), 1e80,
+                                     "Estrin fallback: constant at t=1e80");
+            c.row(4) = Eigen::RowVector3d(1e-322, 0.0, 0.0);
+            checkFixedMatchesDynamic(PPolyND<3, 6>::create({0.0, 1.0}, c, 6),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 6), 1e80,
+                                     "Estrin fallback: tiny c4 at t=1e80");
+        }
+        // Power overflow (t^2 = inf at t = 1e155) for cubic capacity
+        {
+            PPolyND<3, 4>::CoefficientMatrix c = PPolyND<3, 4>::CoefficientMatrix::Zero(4, 3);
+            c.row(0) = Eigen::RowVector3d(102.0, 0.0, 0.0);
+            c.row(2) = Eigen::RowVector3d(1e-320, 0.0, 0.0);
+            checkFixedMatchesDynamic(PPolyND<3, 4>::create({0.0, 1.0}, c, 4),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 4), 1e155,
+                                     "Estrin fallback: tiny c2 at t=1e155");
+        }
+        // Intermediate subtree overflow + cancellation at moderate t = 2.0
+        {
+            PPolyND<3, 6>::CoefficientMatrix c = PPolyND<3, 6>::CoefficientMatrix::Zero(6, 3);
+            c.row(0) = Eigen::RowVector3d(102.0, 0.0, 0.0);
+            c.row(3) = Eigen::RowVector3d(1e308, 0.0, 0.0);
+            c.row(4) = Eigen::RowVector3d(-0.5e308, 0.0, 0.0);
+            checkFixedMatchesDynamic(PPolyND<3, 6>::create({0.0, 1.0}, c, 6),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 6), 2.0,
+                                     "Estrin fallback: cancelling large terms at t=2.0");
+        }
+        // Power underflow (t^4 subnormal/zero at t = 1e-80, 1e-100) with huge c4
+        {
+            PPolyND<3, 6>::CoefficientMatrix c = PPolyND<3, 6>::CoefficientMatrix::Zero(6, 3);
+            c.row(4) = Eigen::RowVector3d(1e300, 0.0, 0.0);
+            checkFixedMatchesDynamic(PPolyND<3, 6>::create({0.0, 1.0}, c, 6),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 6), 1e-80,
+                                     "Estrin fallback: underflow t=1e-80");
+            checkFixedMatchesDynamic(PPolyND<3, 6>::create({0.0, 1.0}, c, 6),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 6), 1e-100,
+                                     "Estrin fallback: underflow t=1e-100");
+        }
+        // Exact t = 0.0 boundary on septic capacity
+        {
+            PPolyND<3, 8>::CoefficientMatrix c = PPolyND<3, 8>::CoefficientMatrix::Zero(8, 3);
+            c.row(0) = Eigen::RowVector3d(102.0, -5.0, 3.0);
+            c.row(7) = Eigen::RowVector3d(1.0, 2.0, 3.0);
+            checkFixedMatchesDynamic(PPolyND<3, 8>::create({0.0, 1.0}, c, 8),
+                                     PPolyND<3>::create({0.0, 1.0}, c, 8), 0.0,
+                                     "Estrin exact t=0.0");
+        }
+        printPass("Estrin extreme-range & overflow fallback");
+    }
+
     std::cout << "\n-------------------------------------------" << std::endl;
     std::cout << "  All Tests Passed Successfully!" << std::endl;
     std::cout << "-------------------------------------------" << std::endl;
