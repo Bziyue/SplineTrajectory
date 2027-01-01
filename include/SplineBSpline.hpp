@@ -305,6 +305,194 @@ namespace SplineTrajectory
         };
     } // namespace detail
 
+    /** @brief 从非均匀五次 B 样条的一段提取 Bézier 控制点及局部雅可比。
+     * @tparam DIM 空间维数。六个输入控制点按支撑顺序排列，输入输出采用同一长度单位。
+     * @details 本段两侧各取四个相邻段长，端点重复节点补零。固定控制点对物理段长的
+     * 对数求偏导。若调用方的边界控制点本身依赖段长，还须另行传递这部分导数。
+     */
+    template <int DIM>
+    class QuinticBezierSpan
+    {
+    public:
+        using Vector = Eigen::Matrix<double, DIM, 1>;
+        using Controls = std::array<Vector, 6>;
+        using Durations = std::array<double, 9>;
+
+        struct Jacobian
+        {
+            Eigen::Matrix<double, 6, 6> controls; ///< 第 i 行是输出 i 对六个控制点的标量权。
+            std::array<Eigen::Matrix<double, DIM, 9>, 6> log_duration; ///< 列序同段长，补零列为零。
+        };
+
+        /** @brief 固定本段归一化参数，对相邻节点间隔独立微分，不累计绝对节点时间。
+         * @param[in] points,seconds 六个相邻控制点及从 i−4 至 i+4 的秒数。中心必须为正。
+         * @param[out] bezier 按参数升序的六个控制点，可与输入重叠。
+         * @param[out] derivative 可选雅可比。只求值时省去微分传播。
+         * @return 输入非法或算术溢出时返回失败，两项输出均不修改。无堆分配。
+         */
+        static Status extract(const Controls &points, const Durations &seconds, Controls &bezier,
+                              Jacobian *derivative = nullptr)
+        {
+            if (!(seconds[4] > 0))
+            {
+                return {ErrorCode::InvalidInput, "Invalid central interval"};
+            }
+            for (int k = 0; k < 9; ++k)
+            {
+                if (!std::isfinite(seconds[k]) || seconds[k] < 0 ||
+                    (seconds[k] > 0 && ((k < 4 && !seconds[k + 1]) || (k > 4 && !seconds[k - 1]))))
+                {
+                    return {ErrorCode::InvalidInput, "Invalid local knot intervals", k};
+                }
+            }
+            for (const auto &p : points)
+            {
+                if (!detail::allFinite(p))
+                {
+                    return {ErrorCode::InvalidInput, "Nonfinite spline control"};
+                }
+            }
+            return derivative ? compute<true>(points, seconds, bezier, derivative)
+                              : compute<false>(points, seconds, bezier, derivative);
+        }
+
+    private:
+        struct Jet
+        {
+            Vector value;
+            Eigen::Matrix<double, 1, 6> weights;
+            Eigen::Matrix<double, DIM, 9> partials;
+        };
+
+        /** @brief 用多仿射极形式依次插入左端和右端，输出 k 对应 5−k 次左端与 k 次右端。
+         * @param[in] points,h 已检查的局部数据，h[4] 为当前跨距。
+         * @param[out] output,jac 成功后提交全部控制点和可选导数。
+         * @return 局部间隔和或结果不可表示时失败。
+         */
+        template <bool Differentiate>
+        static Status compute(const Controls &points, const Durations &h, Controls &output, Jacobian *jac)
+        {
+            using Node = std::conditional_t<Differentiate, Jet, Vector>;
+            std::array<Node, 6> left, work;
+            Controls result;
+            Jacobian derivatives;
+            for (int k = 0; k < 6; ++k)
+            {
+                if constexpr (Differentiate)
+                {
+                    left[k].value = points[k];
+                    left[k].weights.setZero();
+                    left[k].weights(k) = 1;
+                    left[k].partials.setZero();
+                }
+                else
+                {
+                    left[k] = points[k];
+                }
+            }
+
+            // 第 r 层第 j 个插值区间包含本段，局部下标为 [j−1, j+5−r)。
+            // a = 左侧长度 / 总长，∂a/∂log h_l = (I_l−a) h_l / 总长。
+            const auto insert = [&](std::array<Node, 6> &row, int r, int split)
+            {
+                for (int j = 5; j >= r; --j)
+                {
+                    const int lo = j - 1;
+                    const int hi = j + 5 - r;
+                    double before = 0;
+                    double after = 0;
+                    for (int k = lo; k < split; ++k)
+                    {
+                        before += h[k];
+                    }
+                    for (int k = split; k < hi; ++k)
+                    {
+                        after += h[k];
+                    }
+                    const double total = before + after;
+                    if (!std::isfinite(total))
+                    {
+                        return false;
+                    }
+                    if (before == 0)
+                    {
+                        row[j] = row[j - 1];
+                        continue;
+                    }
+                    if (after == 0)
+                    {
+                        continue;
+                    }
+                    const double a = before / total;
+                    const double b = after / total;
+                    const auto &low = row[j - 1];
+                    auto &high = row[j];
+                    if constexpr (Differentiate)
+                    {
+                        const Vector delta = high.value - low.value;
+                        high.partials = b * low.partials + a * high.partials;
+                        for (int k = lo; k < hi; ++k)
+                        {
+                            high.partials.col(k) += ((k < split ? b : -a) * (h[k] / total)) * delta;
+                        }
+                        high.weights = b * low.weights + a * high.weights;
+                        high.value = b * low.value + a * high.value;
+                    }
+                    else
+                    {
+                        high = b * low + a * high;
+                    }
+                }
+                return true;
+            };
+
+            for (int r = 0; r <= 5; ++r)
+            {
+                if (r && !insert(left, r, 4))
+                {
+                    return {ErrorCode::NumericalFailure, "Unrepresentable knot span"};
+                }
+                // 左端前缀供下一个控制点复用。最后一次插右端必取高端，可略去。
+                for (int j = r; j <= 5; ++j)
+                {
+                    work[j] = left[j];
+                }
+                for (int k = r + 1; k < 5; ++k)
+                {
+                    if (!insert(work, k, 5))
+                    {
+                        return {ErrorCode::NumericalFailure, "Unrepresentable knot span"};
+                    }
+                }
+                const int index = 5 - r;
+                if constexpr (Differentiate)
+                {
+                    result[index] = work[5].value;
+                    derivatives.controls.row(index) = work[5].weights;
+                    derivatives.log_duration[index] = work[5].partials;
+                    if (!detail::allFinite(work[5].partials) || !detail::allFinite(work[5].weights))
+                    {
+                        return {ErrorCode::NumericalFailure, "Nonfinite knot derivative"};
+                    }
+                }
+                else
+                {
+                    result[index] = work[5];
+                }
+                if (!detail::allFinite(result[index]))
+                {
+                    return {ErrorCode::NumericalFailure, "Nonfinite span projection"};
+                }
+            }
+            output = result;
+            if constexpr (Differentiate)
+            {
+                *jac = derivatives;
+            }
+            return Status::success();
+        }
+    };
+
     /** @brief Prepared B-spline coordinates for a cubic, quintic or septic SplineND.
      * @tparam Spline A fixed-dimension spline family from SplineTrajectory.hpp.
      * @note Decisions are N-1 free control rows in point-major order, followed by
@@ -1214,6 +1402,28 @@ namespace SplineTrajectory
                 points.row(i) = source.polynomial().evaluate(static_cast<double>(time)).transpose();
             }
             return fitFromWaypoints(points, total, out_x);
+        }
+
+        /** @brief 导出实际 B 样条控制点，包括已按秒制首末导数消元的端部控制点。
+         * @param[in] x 当前基底的有效决策，含可选整体时标。
+         * @param[out] out 每行一个控制点。失败保留原输出，成功后独立于本工作区。
+         * @return 验证或数值失败的状态。分配异常向上传播，不改变已有捕获。
+         */
+        Status exportControls(const Eigen::VectorXd &x, Matrix &out) const
+        {
+            if (const Status status = validateDecision(x); !status)
+            {
+                return status;
+            }
+            Matrix values(n_ + DEGREE, DIM);
+            writeBoundary(timeScale(x), values, nullptr);
+            writeFreeControls(x, values);
+            if (!detail::allFinite(values))
+            {
+                return {ErrorCode::NumericalFailure, "Nonfinite exported controls"};
+            }
+            out.swap(values);
+            return Status::success();
         }
 
         /** @brief Reconstruct the equivalent minimum-effort spline at its interpolation knots. */

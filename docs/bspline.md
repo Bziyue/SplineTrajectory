@@ -31,6 +31,48 @@ above the floor. A failure leaves x unchanged. A successful write preserves ever
 The eliminated controls still enforce physical boundary derivatives, so a time change can alter
 the shape. For shape preservation, use [rescaleTime](trajectory.md#physical-time-and-refinement).
 
+## Local independent durations
+
+For a quintic spline, initialize once using `fitFromSpline` or `fitFromWaypoints`. Call
+`basis.exportControls(x, controls)` to copy all N + 5 rows including both clamped ends.
+The output is independent of the basis and remains unchanged on failure.
+For span i use rows i through i + 5 and durations i − 4 through i + 4, inclusive.
+Pad outside the knot range with zeros. Each physical duration must be finite and positive.
+These inputs define a local B-spline calculation independent of the prepared global time scale.
+
+```cpp
+using Span = SplineTrajectory::QuinticBezierSpan<3>;
+Span::Controls local, bezier;
+Span::Durations widths{};
+for (int k = 0; k < 6; ++k) {
+    local[k] = controls.row(i + k).transpose();
+}
+for (int k = 0; k < 9; ++k) {
+    const int j = i + k - 4;
+    if (j >= 0 && j < int(times.size())) {
+        widths[k] = times[j];
+    }
+}
+Span::Jacobian jac;
+const auto status = Span::extract(local, widths, bezier, &jac);
+```
+
+Check `status` before reading the result. The optional last argument may be omitted.
+`jac.controls(k,j)` is the scalar weight of input row j in output k.
+`jac.log_duration[k].col(j)` is the derivative with respect to log seconds of interval j
+with input controls fixed. Entries for repeated knots are zero. For a clamped moving end,
+differentiate the affected boundary controls separately, or hold their defining intervals
+fixed. Uniform log shifts cancel for fixed controls. Physical derivatives and integrals
+still need their own duration factors.
+
+The implementation evaluates the blossom at both ends of the span. Each interpolation
+weight a is the sum of widths to the left of the evaluation knot divided by the width of the
+current knot interval. Its derivative for an included width h is
+`(indicator_left − a) h / interval_width`. The [test](../tests/bspline/test_quintic_span.cpp)
+checks each column and compares with the independent clamped polynomial solution.
+Independent times are explicit inputs here. The decision layout of `BSplineBasis` remains
+unchanged.
+
 ## Samples, energy and capture
 
 `energy(x)` returns the unweighted physical minimum-derivative integral, including when

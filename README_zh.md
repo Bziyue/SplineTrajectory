@@ -44,6 +44,10 @@
 两套参数化都支持 `checkGradients` 和 `exportSpline(x, output)`。
 [带状求解示例](examples/bspline_banded_gn.cpp) 只依赖 Eigen。
 
+需要独立优化各段时长时，先用 `BSplineBasis::exportControls` 取得含夹持端的控制点。
+[`QuinticBezierSpan`](docs/bspline.md#local-independent-durations) 提取单段 Bézier 控制点，
+同时可求对控制点及各段对数时长的一阶导数。原有整体时标接口保持不变。
+
 ## 🔁 梯度传播
 
 `spline.backward()` 将系数与独立时长偏导映射为分段时长、全部途经点（含端点）及端点导数的梯度，

@@ -78,6 +78,12 @@ static_assert(std::is_void_v<Active>);
 static_assert(std::is_same_v<PreparedMesh, api::Status>);
 
 using Basis = api::BSplineBasis<Spline>;
+using Span = api::QuinticBezierSpan<3>;
+static_assert(std::is_same_v<decltype(declval<const Basis &>().exportControls(
+                                 declval<const Eigen::VectorXd &>(), declval<Basis::Matrix &>())), api::Status>);
+static_assert(std::is_same_v<decltype(Span::extract(declval<const Span::Controls &>(),
+                                                   declval<const Span::Durations &>(),
+                                                   declval<Span::Controls &>(), nullptr)), api::Status>);
 using Model = api::BandedArrowheadMatrix;
 using Solver = api::BandedGNSolver;
 using Report = api::BandedGNResult;

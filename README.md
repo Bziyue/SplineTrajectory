@@ -45,6 +45,10 @@ time scale. Choose a capture budget before preparation. `solveStaged` replays ac
 curvature without another sampling pass. Both parameterizations support `checkGradients` and
 `exportSpline(x, output)`. The [example](examples/bspline_banded_gn.cpp) uses only Eigen.
 
+For independent span lengths, `BSplineBasis::exportControls` and
+[`QuinticBezierSpan`](docs/bspline.md#local-independent-durations) give local Bézier controls
+and exact first derivatives with respect to the control rows and log durations.
+
 ## 🔁 Gradient Propagation
 
 `spline.backward()` maps coefficient and independent duration partials to gradients of

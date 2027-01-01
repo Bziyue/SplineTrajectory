@@ -12,7 +12,7 @@ cmake --build build --parallel
 | `gradients/` / `gradients` | Energy, waypoint, duration and boundary derivatives, including nonuniform meshes and solver transitions |
 | `optimizer/` / `optimizer` | Objective composition, maps, workspace and numerical failures |
 | `convex_hull/` / `convex_hull` | Cold storage estimates, checked conversion, derivative bounds, subdivision and adjoints |
-| `bspline/` / `bspline` | Capture budgets, physical time, merged quadrature, energy, arrowhead solves and staged GN retries |
+| `bspline/` / `bspline` | Independent log-duration projection, capture budgets, physical time, merged quadrature, energy, arrowhead solves and staged GN retries |
 | `compile/` / `compile` | Public headers, callback signatures, English/Chinese README programs and API-page programs |
 | `support/` | Shared checks and allocation counters |
 | `../examples/` / `examples` | Runnable examples and objective gradients |
